@@ -341,6 +341,32 @@ class HAClient:
     async def get_trace(self, domain: str, item_id: str, run_id: str) -> dict[str, Any]:
         return await self.ws_command("trace/get", domain=domain, item_id=item_id, run_id=run_id)
 
+    # ------------------------------------------------------------------ config entries
+    async def list_config_entries(self) -> list[dict[str, Any]]:
+        return await self._json("GET", "/config/config_entries/entry") or []
+
+    async def reload_config_entry(self, entry_id: str) -> Any:
+        return await self._json(
+            "POST", f"/config/config_entries/entry/{quote(entry_id, safe='')}/reload"
+        )
+
+    # ------------------------------------------------------------------ automation/script/scene config
+    async def get_config_item(self, kind: str, item_id: str) -> dict[str, Any] | None:
+        """GET /api/config/<kind>/config/<id>; None when it does not exist."""
+        try:
+            return await self._json("GET", f"/config/{kind}/config/{quote(item_id, safe='')}")
+        except HANotFoundError:
+            return None
+
+    async def save_config_item(self, kind: str, item_id: str, config: dict[str, Any]) -> Any:
+        """POST /api/config/<kind>/config/<id>. HA validates the body and reloads the domain."""
+        return await self._json(
+            "POST", f"/config/{kind}/config/{quote(item_id, safe='')}", json=config
+        )
+
+    async def delete_config_item(self, kind: str, item_id: str) -> Any:
+        return await self._json("DELETE", f"/config/{kind}/config/{quote(item_id, safe='')}")
+
     # ------------------------------------------------------------------ registries
     async def list_areas(self) -> list[dict[str, Any]]:
         return await self.ws_command("config/area_registry/list")

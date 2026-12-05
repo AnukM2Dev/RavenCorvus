@@ -47,6 +47,8 @@ Assistant's own permissions back up the settings below.
 | `HASS_READ_ONLY` | off | `1` removes every write tool |
 | `HASS_ALLOWED_DOMAINS` | all non-sensitive | Comma list; when set, only these domains can be written |
 | `HASS_DENIED_ENTITIES` | none | Comma list of entity ids or globs (`lock.*`, `switch.server_*`) that are never written |
+| `HASS_ALLOW_CONFIG_WRITES` | off | `1` registers `save_config` / `delete_config` (automations, scripts, scenes) |
+| `HASS_PROTECTED_CONFIG` | `*panic*` | Comma list of globs matched against a config item's id and alias; matches are never changed or deleted. Setting it replaces the default |
 | `HASS_ALLOW_SENSITIVE_DOMAINS` | none | Opt in to sensitive domains: a comma list (`climate,cover`) or `all` |
 
 ## Safety model
@@ -89,6 +91,14 @@ Notes on the edges:
 **Read:** `ha_status`, `list_entities` (filter by domain / area / substring), `get_state`, `search_entities`,
 `list_services`, `list_areas`, `list_devices`, `get_history`, `get_logbook`, `render_template`,
 `get_error_log`.
+
+**Config:** `list_config_entries` (`problems_only=true` shows integrations in `setup_error`, `setup_retry` or
+`not_loaded`, with HA's `reason`), `get_config` (stored body of an automation, script or scene),
+`reload_config_entry`, and, with `HASS_ALLOW_CONFIG_WRITES=1`, `save_config` / `delete_config`. Saves go through
+HA's own config API, so HA validates the body and reloads the domain. Every save and delete supports `dry_run`
+and returns `previous` so it can be rolled back by saving it again. The guard refuses protected items
+(`HASS_PROTECTED_CONFIG`), configs naming denylisted entities, and configs whose *actions* touch a sensitive domain
+that is not opted in. Triggers and conditions on a lock, for example, are fine.
 
 **Write:** `call_service` (the single action path, with `dry_run`), `set_state`, `fire_event`.
 

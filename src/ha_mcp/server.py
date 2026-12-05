@@ -177,8 +177,48 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
         automation that 'didn't work'."""
         return await ops.get_automation_trace(entity_id, run_id=run_id, max_steps=max_steps)
 
+    @tool
+    async def list_config_entries(domain: str | None = None, problems_only: bool = False) -> dict:
+        """Integration config entries and whether each loaded. Set problems_only=true to see just
+        the broken ones (setup_error, setup_retry, not_loaded, failed_unload); `reason` explains
+        why, and a re-authentication need shows up here. Filter by integration domain
+        (e.g. 'tplink', 'blink', 'frigate')."""
+        return await ops.list_config_entries(domain=domain, problems_only=problems_only)
+
+    @tool
+    async def get_config(kind: str, item_id: str) -> dict:
+        """Read the stored config of one automation, script or scene by its id
+        (kind='automation'|'script'|'scene'). For an automation, use the 'id' attribute of
+        its entity, not the entity_id."""
+        return await ops.get_config_item(kind, item_id)
+
     # ------------------------------------------------------------------ write
     if not settings.read_only:
+
+        @tool
+        async def reload_config_entry(entry_id: str) -> dict:
+            """Reload one integration config entry by entry_id (from list_config_entries) and
+            report its state before and after."""
+            return await ops.reload_config_entry(entry_id)
+
+        if settings.allow_config_writes:
+
+            @tool
+            async def save_config(
+                kind: str, item_id: str, config: dict, dry_run: bool = False
+            ) -> dict:
+                """Create or replace an automation, script or scene (kind='automation'|'script'|
+                'scene') in HA's UI-managed config, same as the YAML editor. `config` is the
+                item body: alias, triggers/conditions/actions (automation), sequence (script).
+                Use dry_run=true first. The reply includes `previous`; save it back to roll
+                back. Protected items (e.g. PANIC) are refused. Test with a trace afterward."""
+                return await ops.save_config(kind, item_id, config, dry_run=dry_run)
+
+            @tool
+            async def delete_config(kind: str, item_id: str, dry_run: bool = False) -> dict:
+                """Delete an automation, script or scene by id. The reply includes `previous`
+                so it can be restored with save_config."""
+                return await ops.delete_config(kind, item_id, dry_run=dry_run)
 
         @tool
         async def create_backup() -> dict:

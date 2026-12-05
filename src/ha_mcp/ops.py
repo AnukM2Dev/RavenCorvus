@@ -21,7 +21,7 @@ from .formatting import (
     summarize_changes,
     tail_text,
 )
-from .safety import Decision, GuardError, WriteGuard, extract_entity_ids
+from .safety import CONFIG_KINDS, Decision, GuardError, WriteGuard, extract_entity_ids
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 
@@ -213,7 +213,128 @@ class Operations:
         raw = await self.client.get_trace("automation", item_id, run_id)
         return _compact_trace(entity_id, raw, max_steps=max_steps)
 
+    async def list_config_entries(
+        self, *, domain: str | None = None, problems_only: bool = False
+    ) -> dict[str, Any]:
+        """Integration config entries with their load state (loaded, setup_error,
+        setup_retry, not_loaded, ...). Reauth-needed entries carry a reason."""
+        entries = await self.client.list_config_entries()
+        rows = [
+            {
+                "entry_id": e.get("entry_id"),
+                "domain": e.get("domain"),
+                "title": e.get("title"),
+                "state": e.get("state"),
+                "reason": e.get("reason"),
+                "disabled_by": e.get("disabled_by"),
+                "supports_reload": e.get("supports_unload"),
+            }
+            for e in entries
+        ]
+        if domain:
+            rows = [r for r in rows if r["domain"] == domain.lower()]
+        if problems_only:
+            rows = [r for r in rows if r["state"] not in ("loaded", None) and not r["disabled_by"]]
+        rows = [{k: v for k, v in r.items() if v is not None} for r in rows]
+        return {"total": len(rows), "entries": rows}
+
+    async def get_config_item(self, kind: str, item_id: str) -> dict[str, Any]:
+        if kind not in CONFIG_KINDS:
+            raise HAError(f"Unknown config kind '{kind}'. Use one of: {', '.join(CONFIG_KINDS)}.")
+        cfg = await self.client.get_config_item(kind, item_id)
+        if cfg is None:
+            raise HANotFoundError(f"No {kind} with id '{item_id}'")
+        return {"kind": kind, "id": item_id, "config": cfg}
+
     # ================================================================== write
+    async def reload_config_entry(self, entry_id: str) -> dict[str, Any]:
+        entries = await self.client.list_config_entries()
+        entry = next((e for e in entries if e.get("entry_id") == entry_id), None)
+        if entry is None:
+            raise HANotFoundError(f"No config entry with id '{entry_id}'. Use list_config_entries.")
+        self.guard.check_config_entry_reload(entry.get("domain", "")).raise_if_blocked()
+        await self.client.reload_config_entry(entry_id)
+        after = next(
+            (e for e in await self.client.list_config_entries() if e.get("entry_id") == entry_id),
+            {},
+        )
+        return {
+            "entry_id": entry_id,
+            "domain": entry.get("domain"),
+            "title": entry.get("title"),
+            "state_before": entry.get("state"),
+            "state_after": after.get("state"),
+            "reason": after.get("reason"),
+        }
+
+    async def save_config(
+        self, kind: str, item_id: str, config: dict[str, Any], *, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Create or replace an automation/script/scene. Returns the previous config so
+        a bad change can be rolled back by saving it again."""
+        existing = await self.client.get_config_item(kind, item_id) if kind in CONFIG_KINDS else None
+        decision = self.guard.check_config_write(kind, item_id, config, existing)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "would_save": f"{kind}/{item_id}",
+                "allowed": decision.allowed,
+                "reason": decision.reason,
+                "exists": existing is not None,
+                "previous": existing,
+            }
+        decision.raise_if_blocked()
+        await self.client.save_config_item(kind, item_id, config)
+        out: dict[str, Any] = {
+            "saved": f"{kind}/{item_id}",
+            "created": existing is None,
+            "previous": existing,
+        }
+        entity = await self._find_config_entity(kind, item_id, config)
+        if entity:
+            out["entity_id"] = entity["entity_id"]
+            out["state"] = entity["state"]
+        else:
+            out["note"] = (
+                "Saved, but the entity was not found yet. HA reloads asynchronously; confirm with "
+                "search_entities, and run check_config if it never appears."
+            )
+        return out
+
+    async def delete_config(self, kind: str, item_id: str, *, dry_run: bool = False) -> dict[str, Any]:
+        existing = await self.client.get_config_item(kind, item_id) if kind in CONFIG_KINDS else None
+        decision = self.guard.check_config_write(kind, item_id, None, existing, delete=True)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "would_delete": f"{kind}/{item_id}",
+                "allowed": decision.allowed,
+                "reason": decision.reason,
+                "exists": existing is not None,
+                "previous": existing,
+            }
+        decision.raise_if_blocked()
+        if existing is None:
+            raise HANotFoundError(f"No {kind} with id '{item_id}'")
+        await self.client.delete_config_item(kind, item_id)
+        return {"deleted": f"{kind}/{item_id}", "previous": existing}
+
+    async def _find_config_entity(
+        self, kind: str, item_id: str, config: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Locate the entity HA created for a config item (automations/scenes expose the
+        id as an attribute; scripts use the id as the object_id)."""
+        for s in await self.client.get_states():
+            eid = s["entity_id"]
+            if not eid.startswith(f"{kind}."):
+                continue
+            if kind == "script":
+                if eid == f"script.{item_id}":
+                    return {"entity_id": eid, "state": s["state"]}
+            elif str((s.get("attributes") or {}).get("id")) == item_id:
+                return {"entity_id": eid, "state": s["state"]}
+        return None
+
     async def _before_states(self, entity_ids: list[str]) -> dict[str, dict[str, Any]]:
         before: dict[str, dict[str, Any]] = {}
         for eid in entity_ids:

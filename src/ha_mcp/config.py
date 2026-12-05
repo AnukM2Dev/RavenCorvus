@@ -14,6 +14,9 @@ DEFAULT_SENSITIVE_DOMAINS: frozenset[str] = frozenset(
     {"lock", "alarm_control_panel", "cover", "climate", "valve"}
 )
 
+# The alarm response must never be edited by the agent.
+DEFAULT_PROTECTED_CONFIG: frozenset[str] = frozenset({"*panic*"})
+
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -44,6 +47,12 @@ class Settings:
     denied_entities: frozenset[str] = frozenset()
     allow_sensitive: frozenset[str] = frozenset()  # domains opted in
     sensitive_domains: frozenset[str] = DEFAULT_SENSITIVE_DOMAINS
+    # Config writes (automations, scripts, scenes) are opt-in: they run arbitrary
+    # actions the guard cannot see into, so the operator must enable them.
+    allow_config_writes: bool = False
+    # Glob patterns matched against a config item's id and alias; matches are never
+    # created, changed or deleted by the agent.
+    protected_config: frozenset[str] = DEFAULT_PROTECTED_CONFIG
 
     @property
     def rest_base(self) -> str:
@@ -88,4 +97,10 @@ class Settings:
             allowed_domains=_csv("HASS_ALLOWED_DOMAINS"),
             denied_entities=_csv("HASS_DENIED_ENTITIES"),
             allow_sensitive=allow_sensitive,
+            allow_config_writes=_flag("HASS_ALLOW_CONFIG_WRITES", False),
+            protected_config=(
+                _csv("HASS_PROTECTED_CONFIG")
+                if "HASS_PROTECTED_CONFIG" in os.environ
+                else DEFAULT_PROTECTED_CONFIG
+            ),
         )

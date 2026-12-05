@@ -81,6 +81,22 @@ class FakeHA:
             {"entity_id": "light.kitchen", "device_id": "dev1", "area_id": None},
             {"entity_id": "light.bedroom", "device_id": None, "area_id": "bedroom"},
         ]
+        self.config_entries = [
+            {"entry_id": "e_hue", "domain": "hue", "title": "Hue", "state": "loaded",
+             "supports_unload": True, "disabled_by": None, "reason": None},
+            {"entry_id": "e_tplink", "domain": "tplink", "title": "Kasa", "state": "setup_retry",
+             "supports_unload": True, "disabled_by": None, "reason": "Device offline"},
+            {"entry_id": "e_blink", "domain": "blink", "title": "Blink", "state": "setup_error",
+             "supports_unload": True, "disabled_by": None, "reason": "Invalid credentials"},
+            {"entry_id": "e_off", "domain": "tuya", "title": "Tuya", "state": "not_loaded",
+             "supports_unload": True, "disabled_by": "user", "reason": None},
+        ]
+        self.reloaded: list[str] = []
+        # (kind, id) -> stored config body
+        self.config_items: dict[tuple[str, str], dict[str, Any]] = {
+            ("automation", "panic1"): {"alias": "PANIC - sound alarm", "actions": []},
+            ("automation", "night1"): {"alias": "Night Path", "actions": []},
+        }
         self.fail_with: int | None = None  # force every REST call to this status
         self.config_check = {"result": "valid", "errors": None, "warnings": None}
         self.backup_services = {("backup", "create_automatic")}
@@ -192,6 +208,36 @@ class FakeHA:
             return httpx.Response(404, text="404: Not Found")
         if path == "/error_log" and method == "GET":
             return httpx.Response(200, text="\n".join(f"line {i}" for i in range(500)))
+        if path == "/config/config_entries/entry" and method == "GET":
+            return httpx.Response(200, json=self.config_entries)
+        if (m := re.fullmatch(r"/config/config_entries/entry/([^/]+)/reload", path)) and method == "POST":
+            for e in self.config_entries:
+                if e["entry_id"] == m.group(1):
+                    self.reloaded.append(m.group(1))
+                    e["state"] = "loaded"
+                    e["reason"] = None
+                    return httpx.Response(200, json={"require_restart": False})
+            return httpx.Response(404, json={"message": "Invalid entry specified"})
+        if m := re.fullmatch(r"/config/(automation|script|scene)/config/([^/]+)", path):
+            key = (m.group(1), m.group(2))
+            if method == "GET":
+                if key not in self.config_items:
+                    return httpx.Response(404, json={"message": "Resource not found"})
+                return httpx.Response(200, json=self.config_items[key])
+            if method == "POST":
+                body = json.loads(request.content)
+                self.config_items[key] = body
+                if key[0] == "automation":
+                    self.states[f"automation.{re.sub('[^a-z0-9]+', '_', body.get('alias', key[1]).lower())}"] = _state(
+                        f"automation.{re.sub('[^a-z0-9]+', '_', body.get('alias', key[1]).lower())}",
+                        "on", id=key[1], friendly_name=body.get("alias"),
+                    )
+                return httpx.Response(200, json={"result": "ok"})
+            if method == "DELETE":
+                if key not in self.config_items:
+                    return httpx.Response(404, json={"message": "Resource not found"})
+                del self.config_items[key]
+                return httpx.Response(200, json={"result": "ok"})
         if (m := re.fullmatch(r"/events/(.+)", path)) and method == "POST":
             return httpx.Response(200, json={"message": "Event fired."})
         return httpx.Response(404, text=f"no route {method} {path}")

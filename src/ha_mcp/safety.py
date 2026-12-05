@@ -15,6 +15,7 @@ Every refusal names the setting that would permit the call, so the operator
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Iterable
@@ -168,6 +169,79 @@ class WriteGuard:
         domain = entity_domain(entity_id)
         return self.check_service(domain, "set_state", {"entity_id": entity_id})
 
+    # ---------------------------------------------------------------- config items
+    def check_config_write(
+        self,
+        kind: str,
+        item_id: str,
+        config: dict[str, Any] | None,
+        existing: dict[str, Any] | None = None,
+        *,
+        delete: bool = False,
+    ) -> Decision:
+        """Guard for creating/changing/deleting an automation, script or scene.
+
+        The guard cannot execute a config, but it can refuse the ones that name
+        protected items, denylisted entities, or sensitive-domain actions the
+        operator has not opted in to.
+        """
+        verb = "delete" if delete else "write"
+        if self.s.read_only:
+            return self._block(
+                f"Writes are disabled: HASS_READ_ONLY is set. Unset it to {verb} {kind} config."
+            )
+        if kind not in CONFIG_KINDS:
+            return self._block(f"Unknown config kind '{kind}'. Use one of: {', '.join(CONFIG_KINDS)}.")
+        if not self.s.allow_config_writes:
+            return self._block(
+                f"Config writes are off. Set HASS_ALLOW_CONFIG_WRITES=1 to let the agent {verb} "
+                "automations, scripts and scenes."
+            )
+
+        names = [item_id]
+        for body in (config, existing):
+            if body and isinstance(body.get("alias"), str):
+                names.append(body["alias"])
+        for name in names:
+            low = name.strip().lower()
+            for pattern in self.s.protected_config:
+                if fnmatchcase(low, pattern):
+                    return self._block(
+                        f"{kind} '{name}' is protected (HASS_PROTECTED_CONFIG matches '{pattern}'). "
+                        "Edit it in the UI, or change that setting."
+                    )
+        if delete or not config:
+            return Decision(True, "allowed")
+
+        for text in _walk_strings(config):
+            low = text.strip().lower()
+            if _DOTTED.match(low):
+                pattern = self._denied(low)
+                if pattern:
+                    return self._block(
+                        f"Config references '{low}', which is on the denylist (HASS_DENIED_ENTITIES "
+                        f"matches '{pattern}')."
+                    )
+        for text in _walk_strings_in(config, _ACTION_KEYS):
+            low = text.strip().lower()
+            if _DOTTED.match(low) and self._sensitive_blocked(entity_domain(low)):
+                d = entity_domain(low)
+                return self._block(
+                    f"Config acts on '{low}' in sensitive domain '{d}'. Set "
+                    f"HASS_ALLOW_SENSITIVE_DOMAINS={d} (or 'all') to allow it."
+                )
+        return Decision(True, "allowed")
+
+    def check_config_entry_reload(self, domain: str) -> Decision:
+        if self.s.read_only:
+            return self._block("Writes are disabled: HASS_READ_ONLY is set.")
+        pattern = self._denied(f"config_entry.{domain.lower()}")
+        if pattern:
+            return self._block(
+                f"Integration '{domain}' is on the denylist (HASS_DENIED_ENTITIES matches '{pattern}')."
+            )
+        return Decision(True, "allowed")
+
     # ---------------------------------------------------------------- fire_event
     def check_fire_event(self, event_type: str) -> Decision:
         if self.s.read_only:
@@ -183,6 +257,31 @@ class WriteGuard:
                 "events."
             )
         return Decision(True, "allowed")
+
+
+CONFIG_KINDS = ("automation", "script", "scene")
+
+# Subtrees of a config body that perform actions (as opposed to triggers/conditions).
+_ACTION_KEYS = ("actions", "action", "sequence", "entities")
+_DOTTED = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
+
+
+def _walk_strings(node: Any) -> Iterable[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield str(k)
+            yield from _walk_strings(v)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            yield from _walk_strings(v)
+
+
+def _walk_strings_in(config: dict[str, Any], keys: tuple[str, ...]) -> Iterable[str]:
+    for key in keys:
+        if key in config:
+            yield from _walk_strings(config[key])
 
 
 def entities_all_named(entities: tuple[str, ...]) -> bool:

@@ -20,8 +20,11 @@ READ_TOOLS = {
     "get_automation_config",
     "list_automation_traces",
     "get_automation_trace",
+    "list_config_entries",
+    "get_config",
 }
-WRITE_TOOLS = {"call_service", "set_state", "fire_event", "create_backup"}
+# save_config/delete_config only register with HASS_ALLOW_CONFIG_WRITES (see test_config_writes.py)
+WRITE_TOOLS = {"call_service", "set_state", "fire_event", "create_backup", "reload_config_entry"}
 
 
 def payload(result):
