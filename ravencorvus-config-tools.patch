@@ -1,0 +1,702 @@
+From bdf9be1995424a75ad62afb5cf93455d242f06c7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 20:50:26 -0500
+Subject: [PATCH] Add config entry and automation/script/scene config tools
+ (0.4.0)
+
+list_config_entries, get_config, reload_config_entry; save_config/delete_config behind
+HASS_ALLOW_CONFIG_WRITES with dry_run, rollback payload, protected items (default *panic*),
+denylist and sensitive-action checks.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018SQLfWDpnQoqTk8fs67ZDw
+---
+ README.md                   |  10 +++
+ src/ha_mcp/client.py        |  26 ++++++
+ src/ha_mcp/config.py        |  15 ++++
+ src/ha_mcp/ops.py           | 123 ++++++++++++++++++++++++++-
+ src/ha_mcp/safety.py        |  99 ++++++++++++++++++++++
+ src/ha_mcp/server.py        |  40 +++++++++
+ tests/conftest.py           |  46 ++++++++++
+ tests/test_config_writes.py | 164 ++++++++++++++++++++++++++++++++++++
+ tests/test_server.py        |   5 +-
+ 9 files changed, 526 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_config_writes.py
+
+diff --git a/README.md b/README.md
+index b2970a2..5607b10 100644
+--- a/README.md
++++ b/README.md
+@@ -47,6 +47,8 @@ Assistant's own permissions back up the settings below.
+ | `HASS_READ_ONLY` | off | `1` removes every write tool |
+ | `HASS_ALLOWED_DOMAINS` | all non-sensitive | Comma list; when set, only these domains can be written |
+ | `HASS_DENIED_ENTITIES` | none | Comma list of entity ids or globs (`lock.*`, `switch.server_*`) that are never written |
++| `HASS_ALLOW_CONFIG_WRITES` | off | `1` registers `save_config` / `delete_config` (automations, scripts, scenes) |
++| `HASS_PROTECTED_CONFIG` | `*panic*` | Comma list of globs matched against a config item's id and alias; matches are never changed or deleted. Setting it replaces the default |
+ | `HASS_ALLOW_SENSITIVE_DOMAINS` | none | Opt in to sensitive domains: a comma list (`climate,cover`) or `all` |
+ 
+ ## Safety model
+@@ -90,6 +92,14 @@ Notes on the edges:
+ `list_services`, `list_areas`, `list_devices`, `get_history`, `get_logbook`, `render_template`,
+ `get_error_log`.
+ 
++**Config:** `list_config_entries` (`problems_only=true` shows integrations in `setup_error`, `setup_retry` or
++`not_loaded`, with HA's `reason`), `get_config` (stored body of an automation, script or scene),
++`reload_config_entry`, and, with `HASS_ALLOW_CONFIG_WRITES=1`, `save_config` / `delete_config`. Saves go through
++HA's own config API, so HA validates the body and reloads the domain. Every save and delete supports `dry_run`
++and returns `previous` so it can be rolled back by saving it again. The guard refuses protected items
++(`HASS_PROTECTED_CONFIG`), configs naming denylisted entities, and configs whose *actions* touch a sensitive domain
++that is not opted in. Triggers and conditions on a lock, for example, are fine.
++
+ **Write:** `call_service` (the single action path, with `dry_run`), `set_state`, `fire_event`.
+ 
+ Listings are compacted (id, state, name, area, a few useful attributes) so they do not flood the agent's
+diff --git a/src/ha_mcp/client.py b/src/ha_mcp/client.py
+index ada58ca..c820e8c 100644
+--- a/src/ha_mcp/client.py
++++ b/src/ha_mcp/client.py
+@@ -341,6 +341,32 @@ class HAClient:
+     async def get_trace(self, domain: str, item_id: str, run_id: str) -> dict[str, Any]:
+         return await self.ws_command("trace/get", domain=domain, item_id=item_id, run_id=run_id)
+ 
++    # ------------------------------------------------------------------ config entries
++    async def list_config_entries(self) -> list[dict[str, Any]]:
++        return await self._json("GET", "/config/config_entries/entry") or []
++
++    async def reload_config_entry(self, entry_id: str) -> Any:
++        return await self._json(
++            "POST", f"/config/config_entries/entry/{quote(entry_id, safe='')}/reload"
++        )
++
++    # ------------------------------------------------------------------ automation/script/scene config
++    async def get_config_item(self, kind: str, item_id: str) -> dict[str, Any] | None:
++        """GET /api/config/<kind>/config/<id>; None when it does not exist."""
++        try:
++            return await self._json("GET", f"/config/{kind}/config/{quote(item_id, safe='')}")
++        except HANotFoundError:
++            return None
++
++    async def save_config_item(self, kind: str, item_id: str, config: dict[str, Any]) -> Any:
++        """POST /api/config/<kind>/config/<id>. HA validates the body and reloads the domain."""
++        return await self._json(
++            "POST", f"/config/{kind}/config/{quote(item_id, safe='')}", json=config
++        )
++
++    async def delete_config_item(self, kind: str, item_id: str) -> Any:
++        return await self._json("DELETE", f"/config/{kind}/config/{quote(item_id, safe='')}")
++
+     # ------------------------------------------------------------------ registries
+     async def list_areas(self) -> list[dict[str, Any]]:
+         return await self.ws_command("config/area_registry/list")
+diff --git a/src/ha_mcp/config.py b/src/ha_mcp/config.py
+index 07c2752..b3a16bf 100644
+--- a/src/ha_mcp/config.py
++++ b/src/ha_mcp/config.py
+@@ -14,6 +14,9 @@ DEFAULT_SENSITIVE_DOMAINS: frozenset[str] = frozenset(
+     {"lock", "alarm_control_panel", "cover", "climate", "valve"}
+ )
+ 
++# The alarm response must never be edited by the agent.
++DEFAULT_PROTECTED_CONFIG: frozenset[str] = frozenset({"*panic*"})
++
+ _TRUE = {"1", "true", "yes", "on"}
+ 
+ 
+@@ -44,6 +47,12 @@ class Settings:
+     denied_entities: frozenset[str] = frozenset()
+     allow_sensitive: frozenset[str] = frozenset()  # domains opted in
+     sensitive_domains: frozenset[str] = DEFAULT_SENSITIVE_DOMAINS
++    # Config writes (automations, scripts, scenes) are opt-in: they run arbitrary
++    # actions the guard cannot see into, so the operator must enable them.
++    allow_config_writes: bool = False
++    # Glob patterns matched against a config item's id and alias; matches are never
++    # created, changed or deleted by the agent.
++    protected_config: frozenset[str] = DEFAULT_PROTECTED_CONFIG
+ 
+     @property
+     def rest_base(self) -> str:
+@@ -88,4 +97,10 @@ class Settings:
+             allowed_domains=_csv("HASS_ALLOWED_DOMAINS"),
+             denied_entities=_csv("HASS_DENIED_ENTITIES"),
+             allow_sensitive=allow_sensitive,
++            allow_config_writes=_flag("HASS_ALLOW_CONFIG_WRITES", False),
++            protected_config=(
++                _csv("HASS_PROTECTED_CONFIG")
++                if "HASS_PROTECTED_CONFIG" in os.environ
++                else DEFAULT_PROTECTED_CONFIG
++            ),
+         )
+diff --git a/src/ha_mcp/ops.py b/src/ha_mcp/ops.py
+index 4318f89..0f7bee4 100644
+--- a/src/ha_mcp/ops.py
++++ b/src/ha_mcp/ops.py
+@@ -21,7 +21,7 @@ from .formatting import (
+     summarize_changes,
+     tail_text,
+ )
+-from .safety import Decision, GuardError, WriteGuard, extract_entity_ids
++from .safety import CONFIG_KINDS, Decision, GuardError, WriteGuard, extract_entity_ids
+ 
+ _TOKEN = re.compile(r"[a-z0-9]+")
+ 
+@@ -213,7 +213,128 @@ class Operations:
+         raw = await self.client.get_trace("automation", item_id, run_id)
+         return _compact_trace(entity_id, raw, max_steps=max_steps)
+ 
++    async def list_config_entries(
++        self, *, domain: str | None = None, problems_only: bool = False
++    ) -> dict[str, Any]:
++        """Integration config entries with their load state (loaded, setup_error,
++        setup_retry, not_loaded, ...). Reauth-needed entries carry a reason."""
++        entries = await self.client.list_config_entries()
++        rows = [
++            {
++                "entry_id": e.get("entry_id"),
++                "domain": e.get("domain"),
++                "title": e.get("title"),
++                "state": e.get("state"),
++                "reason": e.get("reason"),
++                "disabled_by": e.get("disabled_by"),
++                "supports_reload": e.get("supports_unload"),
++            }
++            for e in entries
++        ]
++        if domain:
++            rows = [r for r in rows if r["domain"] == domain.lower()]
++        if problems_only:
++            rows = [r for r in rows if r["state"] not in ("loaded", None) and not r["disabled_by"]]
++        rows = [{k: v for k, v in r.items() if v is not None} for r in rows]
++        return {"total": len(rows), "entries": rows}
++
++    async def get_config_item(self, kind: str, item_id: str) -> dict[str, Any]:
++        if kind not in CONFIG_KINDS:
++            raise HAError(f"Unknown config kind '{kind}'. Use one of: {', '.join(CONFIG_KINDS)}.")
++        cfg = await self.client.get_config_item(kind, item_id)
++        if cfg is None:
++            raise HANotFoundError(f"No {kind} with id '{item_id}'")
++        return {"kind": kind, "id": item_id, "config": cfg}
++
+     # ================================================================== write
++    async def reload_config_entry(self, entry_id: str) -> dict[str, Any]:
++        entries = await self.client.list_config_entries()
++        entry = next((e for e in entries if e.get("entry_id") == entry_id), None)
++        if entry is None:
++            raise HANotFoundError(f"No config entry with id '{entry_id}'. Use list_config_entries.")
++        self.guard.check_config_entry_reload(entry.get("domain", "")).raise_if_blocked()
++        await self.client.reload_config_entry(entry_id)
++        after = next(
++            (e for e in await self.client.list_config_entries() if e.get("entry_id") == entry_id),
++            {},
++        )
++        return {
++            "entry_id": entry_id,
++            "domain": entry.get("domain"),
++            "title": entry.get("title"),
++            "state_before": entry.get("state"),
++            "state_after": after.get("state"),
++            "reason": after.get("reason"),
++        }
++
++    async def save_config(
++        self, kind: str, item_id: str, config: dict[str, Any], *, dry_run: bool = False
++    ) -> dict[str, Any]:
++        """Create or replace an automation/script/scene. Returns the previous config so
++        a bad change can be rolled back by saving it again."""
++        existing = await self.client.get_config_item(kind, item_id) if kind in CONFIG_KINDS else None
++        decision = self.guard.check_config_write(kind, item_id, config, existing)
++        if dry_run:
++            return {
++                "dry_run": True,
++                "would_save": f"{kind}/{item_id}",
++                "allowed": decision.allowed,
++                "reason": decision.reason,
++                "exists": existing is not None,
++                "previous": existing,
++            }
++        decision.raise_if_blocked()
++        await self.client.save_config_item(kind, item_id, config)
++        out: dict[str, Any] = {
++            "saved": f"{kind}/{item_id}",
++            "created": existing is None,
++            "previous": existing,
++        }
++        entity = await self._find_config_entity(kind, item_id, config)
++        if entity:
++            out["entity_id"] = entity["entity_id"]
++            out["state"] = entity["state"]
++        else:
++            out["note"] = (
++                "Saved, but the entity was not found yet. HA reloads asynchronously; confirm with "
++                "search_entities, and run check_config if it never appears."
++            )
++        return out
++
++    async def delete_config(self, kind: str, item_id: str, *, dry_run: bool = False) -> dict[str, Any]:
++        existing = await self.client.get_config_item(kind, item_id) if kind in CONFIG_KINDS else None
++        decision = self.guard.check_config_write(kind, item_id, None, existing, delete=True)
++        if dry_run:
++            return {
++                "dry_run": True,
++                "would_delete": f"{kind}/{item_id}",
++                "allowed": decision.allowed,
++                "reason": decision.reason,
++                "exists": existing is not None,
++                "previous": existing,
++            }
++        decision.raise_if_blocked()
++        if existing is None:
++            raise HANotFoundError(f"No {kind} with id '{item_id}'")
++        await self.client.delete_config_item(kind, item_id)
++        return {"deleted": f"{kind}/{item_id}", "previous": existing}
++
++    async def _find_config_entity(
++        self, kind: str, item_id: str, config: dict[str, Any]
++    ) -> dict[str, Any] | None:
++        """Locate the entity HA created for a config item (automations/scenes expose the
++        id as an attribute; scripts use the id as the object_id)."""
++        for s in await self.client.get_states():
++            eid = s["entity_id"]
++            if not eid.startswith(f"{kind}."):
++                continue
++            if kind == "script":
++                if eid == f"script.{item_id}":
++                    return {"entity_id": eid, "state": s["state"]}
++            elif str((s.get("attributes") or {}).get("id")) == item_id:
++                return {"entity_id": eid, "state": s["state"]}
++        return None
++
+     async def _before_states(self, entity_ids: list[str]) -> dict[str, dict[str, Any]]:
+         before: dict[str, dict[str, Any]] = {}
+         for eid in entity_ids:
+diff --git a/src/ha_mcp/safety.py b/src/ha_mcp/safety.py
+index 88bc23b..24675fb 100644
+--- a/src/ha_mcp/safety.py
++++ b/src/ha_mcp/safety.py
+@@ -15,6 +15,7 @@ Every refusal names the setting that would permit the call, so the operator
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass, field
+ from fnmatch import fnmatchcase
+ from typing import Any, Iterable
+@@ -168,6 +169,79 @@ class WriteGuard:
+         domain = entity_domain(entity_id)
+         return self.check_service(domain, "set_state", {"entity_id": entity_id})
+ 
++    # ---------------------------------------------------------------- config items
++    def check_config_write(
++        self,
++        kind: str,
++        item_id: str,
++        config: dict[str, Any] | None,
++        existing: dict[str, Any] | None = None,
++        *,
++        delete: bool = False,
++    ) -> Decision:
++        """Guard for creating/changing/deleting an automation, script or scene.
++
++        The guard cannot execute a config, but it can refuse the ones that name
++        protected items, denylisted entities, or sensitive-domain actions the
++        operator has not opted in to.
++        """
++        verb = "delete" if delete else "write"
++        if self.s.read_only:
++            return self._block(
++                f"Writes are disabled: HASS_READ_ONLY is set. Unset it to {verb} {kind} config."
++            )
++        if kind not in CONFIG_KINDS:
++            return self._block(f"Unknown config kind '{kind}'. Use one of: {', '.join(CONFIG_KINDS)}.")
++        if not self.s.allow_config_writes:
++            return self._block(
++                f"Config writes are off. Set HASS_ALLOW_CONFIG_WRITES=1 to let the agent {verb} "
++                "automations, scripts and scenes."
++            )
++
++        names = [item_id]
++        for body in (config, existing):
++            if body and isinstance(body.get("alias"), str):
++                names.append(body["alias"])
++        for name in names:
++            low = name.strip().lower()
++            for pattern in self.s.protected_config:
++                if fnmatchcase(low, pattern):
++                    return self._block(
++                        f"{kind} '{name}' is protected (HASS_PROTECTED_CONFIG matches '{pattern}'). "
++                        "Edit it in the UI, or change that setting."
++                    )
++        if delete or not config:
++            return Decision(True, "allowed")
++
++        for text in _walk_strings(config):
++            low = text.strip().lower()
++            if _DOTTED.match(low):
++                pattern = self._denied(low)
++                if pattern:
++                    return self._block(
++                        f"Config references '{low}', which is on the denylist (HASS_DENIED_ENTITIES "
++                        f"matches '{pattern}')."
++                    )
++        for text in _walk_strings_in(config, _ACTION_KEYS):
++            low = text.strip().lower()
++            if _DOTTED.match(low) and self._sensitive_blocked(entity_domain(low)):
++                d = entity_domain(low)
++                return self._block(
++                    f"Config acts on '{low}' in sensitive domain '{d}'. Set "
++                    f"HASS_ALLOW_SENSITIVE_DOMAINS={d} (or 'all') to allow it."
++                )
++        return Decision(True, "allowed")
++
++    def check_config_entry_reload(self, domain: str) -> Decision:
++        if self.s.read_only:
++            return self._block("Writes are disabled: HASS_READ_ONLY is set.")
++        pattern = self._denied(f"config_entry.{domain.lower()}")
++        if pattern:
++            return self._block(
++                f"Integration '{domain}' is on the denylist (HASS_DENIED_ENTITIES matches '{pattern}')."
++            )
++        return Decision(True, "allowed")
++
+     # ---------------------------------------------------------------- fire_event
+     def check_fire_event(self, event_type: str) -> Decision:
+         if self.s.read_only:
+@@ -185,6 +259,31 @@ class WriteGuard:
+         return Decision(True, "allowed")
+ 
+ 
++CONFIG_KINDS = ("automation", "script", "scene")
++
++# Subtrees of a config body that perform actions (as opposed to triggers/conditions).
++_ACTION_KEYS = ("actions", "action", "sequence", "entities")
++_DOTTED = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
++
++
++def _walk_strings(node: Any) -> Iterable[str]:
++    if isinstance(node, str):
++        yield node
++    elif isinstance(node, dict):
++        for k, v in node.items():
++            yield str(k)
++            yield from _walk_strings(v)
++    elif isinstance(node, (list, tuple)):
++        for v in node:
++            yield from _walk_strings(v)
++
++
++def _walk_strings_in(config: dict[str, Any], keys: tuple[str, ...]) -> Iterable[str]:
++    for key in keys:
++        if key in config:
++            yield from _walk_strings(config[key])
++
++
+ def entities_all_named(entities: tuple[str, ...]) -> bool:
+     """True when the target is a concrete list of entity ids (no 'all'/'none')."""
+     return bool(entities) and all("." in e for e in entities)
+diff --git a/src/ha_mcp/server.py b/src/ha_mcp/server.py
+index 16a7b85..f55ef8b 100644
+--- a/src/ha_mcp/server.py
++++ b/src/ha_mcp/server.py
+@@ -177,9 +177,49 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
+         automation that 'didn't work'."""
+         return await ops.get_automation_trace(entity_id, run_id=run_id, max_steps=max_steps)
+ 
++    @tool
++    async def list_config_entries(domain: str | None = None, problems_only: bool = False) -> dict:
++        """Integration config entries and whether each loaded. Set problems_only=true to see just
++        the broken ones (setup_error, setup_retry, not_loaded, failed_unload); `reason` explains
++        why, and a re-authentication need shows up here. Filter by integration domain
++        (e.g. 'tplink', 'blink', 'frigate')."""
++        return await ops.list_config_entries(domain=domain, problems_only=problems_only)
++
++    @tool
++    async def get_config(kind: str, item_id: str) -> dict:
++        """Read the stored config of one automation, script or scene by its id
++        (kind='automation'|'script'|'scene'). For an automation, use the 'id' attribute of
++        its entity, not the entity_id."""
++        return await ops.get_config_item(kind, item_id)
++
+     # ------------------------------------------------------------------ write
+     if not settings.read_only:
+ 
++        @tool
++        async def reload_config_entry(entry_id: str) -> dict:
++            """Reload one integration config entry by entry_id (from list_config_entries) and
++            report its state before and after."""
++            return await ops.reload_config_entry(entry_id)
++
++        if settings.allow_config_writes:
++
++            @tool
++            async def save_config(
++                kind: str, item_id: str, config: dict, dry_run: bool = False
++            ) -> dict:
++                """Create or replace an automation, script or scene (kind='automation'|'script'|
++                'scene') in HA's UI-managed config, same as the YAML editor. `config` is the
++                item body: alias, triggers/conditions/actions (automation), sequence (script).
++                Use dry_run=true first. The reply includes `previous`; save it back to roll
++                back. Protected items (e.g. PANIC) are refused. Test with a trace afterward."""
++                return await ops.save_config(kind, item_id, config, dry_run=dry_run)
++
++            @tool
++            async def delete_config(kind: str, item_id: str, dry_run: bool = False) -> dict:
++                """Delete an automation, script or scene by id. The reply includes `previous`
++                so it can be restored with save_config."""
++                return await ops.delete_config(kind, item_id, dry_run=dry_run)
++
+         @tool
+         async def create_backup() -> dict:
+             """Start a Home Assistant backup using HA's own backup settings. Do this before bulk
+diff --git a/tests/conftest.py b/tests/conftest.py
+index f79f384..1c2649d 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -81,6 +81,22 @@ class FakeHA:
+             {"entity_id": "light.kitchen", "device_id": "dev1", "area_id": None},
+             {"entity_id": "light.bedroom", "device_id": None, "area_id": "bedroom"},
+         ]
++        self.config_entries = [
++            {"entry_id": "e_hue", "domain": "hue", "title": "Hue", "state": "loaded",
++             "supports_unload": True, "disabled_by": None, "reason": None},
++            {"entry_id": "e_tplink", "domain": "tplink", "title": "Kasa", "state": "setup_retry",
++             "supports_unload": True, "disabled_by": None, "reason": "Device offline"},
++            {"entry_id": "e_blink", "domain": "blink", "title": "Blink", "state": "setup_error",
++             "supports_unload": True, "disabled_by": None, "reason": "Invalid credentials"},
++            {"entry_id": "e_off", "domain": "tuya", "title": "Tuya", "state": "not_loaded",
++             "supports_unload": True, "disabled_by": "user", "reason": None},
++        ]
++        self.reloaded: list[str] = []
++        # (kind, id) -> stored config body
++        self.config_items: dict[tuple[str, str], dict[str, Any]] = {
++            ("automation", "panic1"): {"alias": "PANIC - sound alarm", "actions": []},
++            ("automation", "night1"): {"alias": "Night Path", "actions": []},
++        }
+         self.fail_with: int | None = None  # force every REST call to this status
+         self.config_check = {"result": "valid", "errors": None, "warnings": None}
+         self.backup_services = {("backup", "create_automatic")}
+@@ -192,6 +208,36 @@ class FakeHA:
+             return httpx.Response(404, text="404: Not Found")
+         if path == "/error_log" and method == "GET":
+             return httpx.Response(200, text="\n".join(f"line {i}" for i in range(500)))
++        if path == "/config/config_entries/entry" and method == "GET":
++            return httpx.Response(200, json=self.config_entries)
++        if (m := re.fullmatch(r"/config/config_entries/entry/([^/]+)/reload", path)) and method == "POST":
++            for e in self.config_entries:
++                if e["entry_id"] == m.group(1):
++                    self.reloaded.append(m.group(1))
++                    e["state"] = "loaded"
++                    e["reason"] = None
++                    return httpx.Response(200, json={"require_restart": False})
++            return httpx.Response(404, json={"message": "Invalid entry specified"})
++        if m := re.fullmatch(r"/config/(automation|script|scene)/config/([^/]+)", path):
++            key = (m.group(1), m.group(2))
++            if method == "GET":
++                if key not in self.config_items:
++                    return httpx.Response(404, json={"message": "Resource not found"})
++                return httpx.Response(200, json=self.config_items[key])
++            if method == "POST":
++                body = json.loads(request.content)
++                self.config_items[key] = body
++                if key[0] == "automation":
++                    self.states[f"automation.{re.sub('[^a-z0-9]+', '_', body.get('alias', key[1]).lower())}"] = _state(
++                        f"automation.{re.sub('[^a-z0-9]+', '_', body.get('alias', key[1]).lower())}",
++                        "on", id=key[1], friendly_name=body.get("alias"),
++                    )
++                return httpx.Response(200, json={"result": "ok"})
++            if method == "DELETE":
++                if key not in self.config_items:
++                    return httpx.Response(404, json={"message": "Resource not found"})
++                del self.config_items[key]
++                return httpx.Response(200, json={"result": "ok"})
+         if (m := re.fullmatch(r"/events/(.+)", path)) and method == "POST":
+             return httpx.Response(200, json={"message": "Event fired."})
+         return httpx.Response(404, text=f"no route {method} {path}")
+diff --git a/tests/test_config_writes.py b/tests/test_config_writes.py
+new file mode 100644
+index 0000000..a219998
+--- /dev/null
++++ b/tests/test_config_writes.py
+@@ -0,0 +1,164 @@
++"""Config entries and automation/script/scene config tools."""
++
++from __future__ import annotations
++
++import pytest
++
++from ha_mcp.client import HAError
++from ha_mcp.safety import GuardError
++
++WATCHDOG = {
++    "alias": "Watchdog - critical devices down",
++    "triggers": [{"trigger": "time_pattern", "hours": "/3"}],
++    "actions": [{"action": "notify.mobile_app_mikes_iphone", "data": {"message": "x"}}],
++}
++
++
++@pytest.fixture
++def writable(make_ops):
++    return lambda **kw: make_ops(allow_config_writes=True, **kw)
++
++
++# ----------------------------------------------------------------- config entries
++async def test_list_config_entries_problems_only(make_ops):
++    out = await make_ops().list_config_entries(problems_only=True)
++    ids = {e["entry_id"] for e in out["entries"]}
++    assert ids == {"e_tplink", "e_blink"}  # loaded and user-disabled are not problems
++    blink = next(e for e in out["entries"] if e["entry_id"] == "e_blink")
++    assert blink["reason"] == "Invalid credentials"
++
++
++async def test_list_config_entries_domain_filter(make_ops):
++    out = await make_ops().list_config_entries(domain="HUE")
++    assert [e["entry_id"] for e in out["entries"]] == ["e_hue"]
++
++
++async def test_reload_config_entry_reports_before_after(make_ops, ha):
++    out = await make_ops().reload_config_entry("e_tplink")
++    assert out["state_before"] == "setup_retry" and out["state_after"] == "loaded"
++    assert ha.reloaded == ["e_tplink"]
++
++
++async def test_reload_unknown_entry(make_ops):
++    with pytest.raises(HAError, match="No config entry"):
++        await make_ops().reload_config_entry("nope")
++
++
++async def test_reload_blocked_when_read_only_or_denied(make_ops, ha):
++    with pytest.raises(GuardError):
++        await make_ops(read_only=True).reload_config_entry("e_tplink")
++    with pytest.raises(GuardError, match="denylist"):
++        await make_ops(denied_entities=frozenset({"config_entry.tplink"})).reload_config_entry("e_tplink")
++    assert ha.reloaded == []
++
++
++# ----------------------------------------------------------------- save/delete
++async def test_config_writes_off_by_default(make_ops, ha):
++    with pytest.raises(GuardError, match="HASS_ALLOW_CONFIG_WRITES"):
++        await make_ops().save_config("automation", "wd1", WATCHDOG)
++    assert ("automation", "wd1") not in ha.config_items
++
++
++async def test_save_creates_and_reports_entity(writable, ha):
++    out = await writable().save_config("automation", "wd1", WATCHDOG)
++    assert out["created"] is True and out["previous"] is None
++    assert out["entity_id"] == "automation.watchdog_critical_devices_down"
++    assert ha.config_items[("automation", "wd1")] == WATCHDOG
++
++
++async def test_save_update_returns_previous_for_rollback(writable, ha):
++    ops = writable()
++    await ops.save_config("automation", "wd1", WATCHDOG)
++    changed = {**WATCHDOG, "alias": "Watchdog v2"}
++    out = await ops.save_config("automation", "wd1", changed)
++    assert out["created"] is False and out["previous"] == WATCHDOG
++    await ops.save_config("automation", "wd1", out["previous"])  # roll back
++    assert ha.config_items[("automation", "wd1")] == WATCHDOG
++
++
++async def test_dry_run_changes_nothing(writable, ha):
++    out = await writable().save_config("automation", "wd1", WATCHDOG, dry_run=True)
++    assert out["dry_run"] and out["allowed"] and out["exists"] is False
++    assert ("automation", "wd1") not in ha.config_items
++    assert not any(r.method == "POST" and "/config/automation" in r.url.path for r in ha.requests)
++
++
++async def test_panic_items_are_protected_by_id_and_alias(writable, ha):
++    ops = writable()
++    with pytest.raises(GuardError, match="protected"):
++        await ops.save_config("automation", "panic1", WATCHDOG)  # existing, by id
++    with pytest.raises(GuardError, match="protected"):
++        await ops.save_config("automation", "new9", {**WATCHDOG, "alias": "PANIC lights"})
++    with pytest.raises(GuardError, match="protected"):
++        await ops.delete_config("automation", "panic1")
++    assert ("automation", "panic1") in ha.config_items
++
++
++async def test_protected_patterns_are_operator_configurable(writable, ha):
++    ops = writable(protected_config=frozenset({"night*"}))
++    with pytest.raises(GuardError, match="protected"):
++        await ops.save_config("automation", "night1", WATCHDOG)
++    # default PANIC pattern replaced, so PANIC is now editable: operator's call
++    out = await ops.save_config("automation", "panic1", WATCHDOG, dry_run=True)
++    assert out["allowed"]
++
++
++async def test_sensitive_actions_blocked_until_opted_in(writable, ha):
++    unlock = {"alias": "Let me in", "actions": [{"action": "lock.unlock", "target": {"entity_id": "lock.front_door"}}]}
++    with pytest.raises(GuardError, match="HASS_ALLOW_SENSITIVE_DOMAINS=lock"):
++        await writable().save_config("automation", "u1", unlock)
++    out = await writable(allow_sensitive=frozenset({"lock"})).save_config("automation", "u1", unlock)
++    assert out["saved"] == "automation/u1"
++
++
++async def test_sensitive_entity_as_trigger_is_fine(writable):
++    cfg = {
++        "alias": "Door open alert",
++        "triggers": [{"trigger": "state", "entity_id": "lock.front_door"}],
++        "actions": [{"action": "notify.mobile_app_mikes_iphone", "data": {"message": "door"}}],
++    }
++    assert (await writable().save_config("automation", "d1", cfg, dry_run=True))["allowed"]
++
++
++async def test_denylist_applies_inside_config(writable):
++    cfg = {"alias": "Fan", "actions": [{"action": "switch.turn_on", "target": {"entity_id": "switch.fan"}}]}
++    ops = writable(denied_entities=frozenset({"switch.fan"}))
++    with pytest.raises(GuardError, match="denylist"):
++        await ops.save_config("automation", "f1", cfg)
++
++
++async def test_delete_roundtrip_and_missing(writable, ha):
++    ops = writable()
++    out = await ops.delete_config("automation", "night1")
++    assert out["previous"]["alias"] == "Night Path"
++    assert ("automation", "night1") not in ha.config_items
++    with pytest.raises(HAError, match="No automation"):
++        await ops.delete_config("automation", "night1")
++
++
++async def test_unknown_kind_rejected(writable):
++    with pytest.raises(GuardError, match="Unknown config kind"):
++        await writable().save_config("blueprint", "x", WATCHDOG)
++
++
++async def test_get_config_item(make_ops):
++    out = await make_ops().get_config_item("automation", "night1")
++    assert out["config"]["alias"] == "Night Path"
++    with pytest.raises(HAError):
++        await make_ops().get_config_item("automation", "missing")
++
++
++# ----------------------------------------------------------------- server surface
++async def test_server_registers_config_tools_by_setting(make_ops):
++    from ha_mcp.server import build_server
++
++    async def names(ops):
++        return {t.name for t in await build_server(ops=ops).list_tools()}
++
++    base = await names(make_ops())
++    assert {"list_config_entries", "get_config", "reload_config_entry"} <= base
++    assert "save_config" not in base and "delete_config" not in base
++    assert {"save_config", "delete_config"} <= await names(make_ops(allow_config_writes=True))
++    ro = await names(make_ops(read_only=True, allow_config_writes=True))
++    assert "reload_config_entry" not in ro and "save_config" not in ro
++    assert {"list_config_entries", "get_config"} <= ro
+diff --git a/tests/test_server.py b/tests/test_server.py
+index 5b530d4..7f9ac90 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -20,8 +20,11 @@ READ_TOOLS = {
+     "get_automation_config",
+     "list_automation_traces",
+     "get_automation_trace",
++    "list_config_entries",
++    "get_config",
+ }
+-WRITE_TOOLS = {"call_service", "set_state", "fire_event", "create_backup"}
++# save_config/delete_config only register with HASS_ALLOW_CONFIG_WRITES (see test_config_writes.py)
++WRITE_TOOLS = {"call_service", "set_state", "fire_event", "create_backup", "reload_config_entry"}
+ 
+ 
+ def payload(result):
+-- 
+2.43.0
+
