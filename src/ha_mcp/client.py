@@ -84,6 +84,23 @@ def _iso(dt: datetime) -> str:
 
 
 # --------------------------------------------------------------------------- client
+def format_system_log(entries: list[dict[str, Any]]) -> str:
+    """Render system_log/list entries oldest-first, one line each (newest at the bottom)."""
+    from datetime import datetime, timezone
+
+    rows = []
+    for e in entries:
+        ts = e.get("timestamp") or 0
+        when = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        msg = e.get("message") or [""]
+        text = msg[0] if isinstance(msg, list) and msg else str(msg)
+        count = e.get("count") or 1
+        rows.append((ts, f"{when} {e.get('level', '')} ({e.get('name', '')}) {text}"
+                         + (f" [x{count}]" if count > 1 else "")))
+    rows.sort(key=lambda r: r[0])
+    return "\n".join(r[1] for r in rows) or "(system log is empty)"
+
+
 class HAClient:
     def __init__(
         self,
@@ -202,8 +219,20 @@ class HAClient:
         return resp.text
 
     async def get_error_log(self) -> str:
-        resp = await self._request("GET", "/error_log")
-        return resp.text
+        """Raw error log via REST; falls back to the system_log over WebSocket.
+
+        Through the Supervisor proxy (the add-on), ``/api/error_log`` returns 404, so the
+        fallback is what add-on deployments actually use.
+        """
+        try:
+            resp = await self._request("GET", "/error_log")
+            return resp.text
+        except HANotFoundError:
+            entries = await self.ws_command("system_log/list") or []
+            return format_system_log(entries)
+
+    async def check_config(self) -> dict[str, Any]:
+        return await self._json("POST", "/config/core/check_config")
 
     # ------------------------------------------------------------------ write: REST
     # NOTE: these methods do not enforce policy. The server/CLI call
@@ -300,6 +329,43 @@ class HAClient:
 
     async def ws_command(self, msg_type: str, **payload: Any) -> Any:
         return (await self.ws_commands([(msg_type, payload)]))[0]
+
+    # ------------------------------------------------------------------ automations / traces
+    async def automation_config(self, entity_id: str) -> dict[str, Any]:
+        result = await self.ws_command("automation/config", entity_id=entity_id)
+        return (result or {}).get("config", result or {})
+
+    async def list_traces(self, domain: str, item_id: str) -> list[dict[str, Any]]:
+        return await self.ws_command("trace/list", domain=domain, item_id=item_id) or []
+
+    async def get_trace(self, domain: str, item_id: str, run_id: str) -> dict[str, Any]:
+        return await self.ws_command("trace/get", domain=domain, item_id=item_id, run_id=run_id)
+
+    # ------------------------------------------------------------------ config entries
+    async def list_config_entries(self) -> list[dict[str, Any]]:
+        return await self._json("GET", "/config/config_entries/entry") or []
+
+    async def reload_config_entry(self, entry_id: str) -> Any:
+        return await self._json(
+            "POST", f"/config/config_entries/entry/{quote(entry_id, safe='')}/reload"
+        )
+
+    # ------------------------------------------------------------------ automation/script/scene config
+    async def get_config_item(self, kind: str, item_id: str) -> dict[str, Any] | None:
+        """GET /api/config/<kind>/config/<id>; None when it does not exist."""
+        try:
+            return await self._json("GET", f"/config/{kind}/config/{quote(item_id, safe='')}")
+        except HANotFoundError:
+            return None
+
+    async def save_config_item(self, kind: str, item_id: str, config: dict[str, Any]) -> Any:
+        """POST /api/config/<kind>/config/<id>. HA validates the body and reloads the domain."""
+        return await self._json(
+            "POST", f"/config/{kind}/config/{quote(item_id, safe='')}", json=config
+        )
+
+    async def delete_config_item(self, kind: str, item_id: str) -> Any:
+        return await self._json("DELETE", f"/config/{kind}/config/{quote(item_id, safe='')}")
 
     # ------------------------------------------------------------------ registries
     async def list_areas(self) -> list[dict[str, Any]]:

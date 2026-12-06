@@ -60,7 +60,7 @@ async def test_call_with_entity_shorthand_and_data(run_cli, ha):
 async def test_call_blocked_exits_2_with_message_on_stderr(run_cli, ha):
     code, out, err = await run_cli("call", "lock", "unlock", "-e", "lock.front_door")
     assert code == 2 and out == ""
-    assert "blocked" in err and "HASS_ALLOW_SENSITIVE_DOMAINS" in err
+    assert "RESTRICTED" in err and "Override" in err
     assert ha.states["lock.front_door"]["state"] == "locked"
 
 

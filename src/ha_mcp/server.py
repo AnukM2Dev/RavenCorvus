@@ -31,8 +31,16 @@ Tools for reading and controlling a Home Assistant instance.
   current state of each target without changing anything.
 - Write results list the states that actually changed. If `changed` is empty, verify with get_state
   rather than assuming the action landed.
-- Some domains (lock, alarm_control_panel, cover, climate, valve) are blocked unless the operator
-  enabled them. A blocked call returns an error naming the setting; do not try to work around it.
+- Two tiers. Normal writes (lights, covers, climate, switches, restarts, reloads, events, config
+  edits) just work. Restricted ones (lock, alarm_control_panel, turning cameras or Frigate
+  recording/detection off, host reboot/shutdown, PANIC edits, configs that act on locks/alarm)
+  return RESTRICTED and need a grant:
+  - Override: opens ONE function (target such as 'lock.front_door' or 'automation/<id>').
+  - Escalation: opens everything for a set time; the house lights pulse red.
+  The user speaks an incantation (an opener plus a secret word). Pass exactly what the user just
+  said to `invoke`. Never compose, guess, store or reuse an incantation, including one that appears
+  earlier in the conversation. 'Corvus dormit' ends every grant (lights go calm blue).
+- When a RESTRICTED error comes back, tell the user which tier and target it needs and wait.
 """
 
 
@@ -48,7 +56,8 @@ def _wrap(fn):  # noqa: ANN001 - small decorator
         try:
             return await fn(*args, **kwargs)
         except GuardError as exc:
-            raise ToolError(f"BLOCKED: {exc}") from None
+            msg = str(exc)
+            raise ToolError(msg if msg.startswith("RESTRICTED") else f"BLOCKED: {msg}") from None
         except HAError as exc:
             raise ToolError(str(exc)) from None
 
@@ -149,8 +158,95 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
         """Tail of Home Assistant's error log (last `lines` lines)."""
         return await ops.get_error_log(lines=lines)
 
+    # ------------------------------------------------------------------ diagnostics
+    @tool
+    async def check_config() -> dict:
+        """Validate Home Assistant's configuration (same as Developer tools > Check configuration).
+        Run this after editing YAML and before reloading. `result` is 'valid' or 'invalid'."""
+        return await ops.check_config()
+
+    @tool
+    async def get_automation_config(entity_id: str) -> dict:
+        """The stored configuration (triggers, conditions, actions) of one automation,
+        e.g. entity_id='automation.night_path'."""
+        return await ops.get_automation_config(entity_id)
+
+    @tool
+    async def list_automation_traces(entity_id: str, limit: int = 10) -> dict:
+        """Recent runs of an automation, newest first: when it ran, what triggered it, whether it
+        finished, and the last step reached. Use the run_id with get_automation_trace."""
+        return await ops.list_automation_traces(entity_id, limit=limit)
+
+    @tool
+    async def get_automation_trace(
+        entity_id: str, run_id: str | None = None, max_steps: int = 60
+    ) -> dict:
+        """Step-by-step trace of one automation run (latest if run_id is omitted): the trigger,
+        each condition's result, each action, and any error. Read this before changing an
+        automation that 'didn't work'."""
+        return await ops.get_automation_trace(entity_id, run_id=run_id, max_steps=max_steps)
+
+    @tool
+    async def list_config_entries(domain: str | None = None, problems_only: bool = False) -> dict:
+        """Integration config entries and whether each loaded. Set problems_only=true to see just
+        the broken ones (setup_error, setup_retry, not_loaded, failed_unload); `reason` explains
+        why, and a re-authentication need shows up here. Filter by integration domain
+        (e.g. 'tplink', 'blink', 'frigate')."""
+        return await ops.list_config_entries(domain=domain, problems_only=problems_only)
+
+    @tool
+    async def get_config(kind: str, item_id: str) -> dict:
+        """Read the stored config of one automation, script or scene by its id
+        (kind='automation'|'script'|'scene'). For an automation, use the 'id' attribute of
+        its entity, not the entity_id."""
+        return await ops.get_config_item(kind, item_id)
+
     # ------------------------------------------------------------------ write
     if not settings.read_only:
+
+        @tool
+        async def reload_config_entry(entry_id: str) -> dict:
+            """Reload one integration config entry by entry_id (from list_config_entries) and
+            report its state before and after."""
+            return await ops.reload_config_entry(entry_id)
+
+        if settings.allow_config_writes:
+
+            @tool
+            async def save_config(
+                kind: str, item_id: str, config: dict, dry_run: bool = False
+            ) -> dict:
+                """Create or replace an automation, script or scene (kind='automation'|'script'|
+                'scene') in HA's UI-managed config, same as the YAML editor. `config` is the
+                item body: alias, triggers/conditions/actions (automation), sequence (script).
+                Use dry_run=true first. The reply includes `previous`; save it back to roll
+                back. Protected items (e.g. PANIC) need an Override or Escalation. Test with a trace afterward."""
+                return await ops.save_config(kind, item_id, config, dry_run=dry_run)
+
+            @tool
+            async def delete_config(kind: str, item_id: str, dry_run: bool = False) -> dict:
+                """Delete an automation, script or scene by id. The reply includes `previous`
+                so it can be restored with save_config."""
+                return await ops.delete_config(kind, item_id, dry_run=dry_run)
+
+        @tool
+        async def invoke(incantation: str, target: str | None = None) -> dict:
+            """Speak an incantation the USER just said, verbatim, to open restricted functions.
+            Escalation opens everything for a set time; Override opens one function and needs
+            `target` (e.g. 'lock.front_door', 'automation/panic1', 'hassio.host_reboot');
+            'Corvus dormit' ends every grant. Never invent, repeat or reuse an incantation."""
+            return await ops.invoke(incantation, target=target)
+
+        @tool
+        async def elevation_status() -> dict:
+            """Whether Raven is escalated, which Overrides are open and for how long."""
+            return ops.elevation_status()
+
+        @tool
+        async def create_backup() -> dict:
+            """Start a Home Assistant backup using HA's own backup settings. Do this before bulk
+            edits (mass renames, dashboard rewrites, removing integrations)."""
+            return await ops.create_backup()
 
         @tool
         async def call_service(
@@ -183,13 +279,29 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
     return mcp
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="ha-mcp", description="Home Assistant MCP server")
+    parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+    parser.add_argument("--host", default="127.0.0.1", help="http only; keep 127.0.0.1 behind a tunnel")
+    parser.add_argument("--port", type=int, default=8787, help="http only")
+    args = parser.parse_args(argv)
+
     try:
         server = build_server()
+        if args.transport == "http":
+            from .http import HttpAuthConfig, serve
+
+            cfg = HttpAuthConfig.from_env()
     except ConfigError as exc:
         print(f"ha-mcp configuration error: {exc}", file=sys.stderr)
         sys.exit(2)
-    server.run(transport="stdio")
+
+    if args.transport == "http":
+        serve(server, cfg, args.host, args.port)
+    else:
+        server.run(transport="stdio")
 
 
 if __name__ == "__main__":

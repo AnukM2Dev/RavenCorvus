@@ -86,7 +86,7 @@ async def test_call_service_multiple_entities(make_ops):
 
 async def test_blocked_call_raises_and_sends_nothing(make_ops, ha):
     ops = make_ops()
-    with pytest.raises(GuardError, match="HASS_ALLOW_SENSITIVE_DOMAINS"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await ops.call_service("lock", "unlock", {"entity_id": "lock.front_door"})
     assert not any(r.method == "POST" for r in ha.requests)
     assert ha.states["lock.front_door"]["state"] == "locked"
@@ -121,7 +121,7 @@ async def test_dry_run_changes_nothing_and_reports_policy(make_ops, ha):
 async def test_dry_run_of_blocked_call_returns_reason_instead_of_raising(make_ops):
     out = await make_ops().call_service("lock", "unlock", {"entity_id": "lock.front_door"}, dry_run=True)
     assert out["allowed"] is False
-    assert "HASS_ALLOW_SENSITIVE_DOMAINS" in out["reason"]
+    assert "Override for 'lock.front_door'" in out["reason"]
 
 
 async def test_dry_run_flags_unknown_service(make_ops):
@@ -142,8 +142,8 @@ async def test_set_state_on_sensitive_domain_blocked(make_ops, ha):
     assert ha.states["lock.front_door"]["state"] == "locked"
 
 
-async def test_fire_event_requires_opt_in(make_ops):
-    with pytest.raises(GuardError):
-        await make_ops().fire_event("custom_event")
-    ok = await make_ops(allow_sensitive=DEFAULT_SENSITIVE_DOMAINS).fire_event("custom_event", data={"a": 1})
+async def test_fire_event_is_a_normal_write(make_ops):
+    ok = await make_ops().fire_event("custom_event", data={"a": 1})
     assert ok["event_type"] == "custom_event"
+    with pytest.raises(GuardError, match="denylist"):
+        await make_ops(denied_entities=frozenset({"event.custom_*"})).fire_event("custom_event")
