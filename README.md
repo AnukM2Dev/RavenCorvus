@@ -45,46 +45,49 @@ Assistant's own permissions back up the settings below.
 | `HASS_VERIFY_TLS` | `1` | Set `0` for self-signed certificates |
 | `HASS_TIMEOUT` | `15` | Seconds, per request and for WebSocket connect |
 | `HASS_READ_ONLY` | off | `1` removes every write tool |
-| `HASS_ALLOWED_DOMAINS` | all non-sensitive | Comma list; when set, only these domains can be written |
-| `HASS_DENIED_ENTITIES` | none | Comma list of entity ids or globs (`lock.*`, `switch.server_*`) that are never written |
-| `HASS_ALLOW_CONFIG_WRITES` | off | `1` registers `save_config` / `delete_config` (automations, scripts, scenes) |
-| `HASS_PROTECTED_CONFIG` | `*panic*` | Comma list of globs matched against a config item's id and alias; matches are never changed or deleted. Setting it replaces the default |
-| `HASS_ALLOW_SENSITIVE_DOMAINS` | none | Opt in to sensitive domains: a comma list (`climate,cover`) or `all` |
+| `HASS_ALLOWED_DOMAINS` | every domain | Optional comma allowlist; when set, only these domains can be written |
+| `HASS_DENIED_ENTITIES` | none | Comma list of entity ids or globs (`lock.safe`, `switch.server_*`, `event.*`) never written, **even when escalated** |
+| `HASS_ALLOW_CONFIG_WRITES` | on | `0` removes `save_config` / `delete_config` |
+| `HASS_PROTECTED_CONFIG` | `*panic*` | Globs on a config item's id/alias whose edit or delete is restricted |
+| `HASS_RESTRICTED_DOMAINS` | `lock,alarm_control_panel` | Domains whose writes are restricted |
+| `HASS_RESTRICTED_OFF` | `camera.*,switch.*_recordings,switch.*_detect,switch.*_snapshots` | Entities where turning **off** is restricted |
+| `HASS_RESTRICTED_SERVICES` | `hassio.host_reboot,hassio.host_shutdown,homeassistant.stop` | Services that are restricted |
+| `HASS_ALLOW_SENSITIVE_DOMAINS` | none | Take restricted domains out of the restricted tier: a comma list or `all` |
+| `HASS_ESCALATION_SECRET` | none | Secret word that completes the Escalation incantation. Empty = Escalation unavailable |
+| `HASS_OVERRIDE_SECRET` | none | Secret word that completes the Override incantation. Must differ from the Escalation secret |
+| `HASS_ESCALATION_MINUTES` / `HASS_OVERRIDE_MINUTES` | `15` / `5` | How long a grant lasts |
+| `HASS_ESCALATION_OPENERS` / `HASS_OVERRIDE_OPENERS` / `HASS_STAND_DOWN_PHRASES` | see below | `\|`-separated phrases |
+| `HASS_MAX_FAILED_INCANTATIONS` / `HASS_LOCKOUT_MINUTES` | `5` / `15` | Failed incantations before both tiers are sealed, and for how long |
+| `HASS_ELEVATION_LIGHTS` | on | `0` turns the light response off |
+| `HASS_ACCENT_LIGHT` / `HASS_OVERRIDE_LIGHT` | `light.family_room_wall_lamp` / `light.kitchen_lights` | Glows red while escalated / pulses for an Override |
+| `HASS_QUIET_AREAS` / `HASS_QUIET_HOURS` | `bedroom` / `22:00-07:00` | Lights in areas whose name contains these words sit the light response out during quiet hours |
 
-## Safety model
+## Safety model: two tiers
 
-The default posture is permissive for ordinary domains but blocks sensitive ones until the operator opts in,
-because an agent with an HA token can unlock doors. Sensitive domains: `lock`, `alarm_control_panel`,
-`cover`, `climate`, `valve`.
+**Normal** writes just work: lights, switches, covers, climate, scenes, scripts, restarts and reloads,
+events, automation/script/scene edits.
 
-Checks run in this order and the first failure wins:
+**Restricted** writes return `RESTRICTED` until a grant covers them:
 
-1. `HASS_READ_ONLY`: write tools are not even registered, so the agent never sees an action it cannot take.
-2. `HASS_DENIED_ENTITIES`: beats every opt-in. Patterns are matched against the entity ids in the call **and**
-   against the `domain.service` name, so `script.*` also stops a direct `script.my_script` call (HA exposes
-   scripts as services with no entity id in the payload).
-3. Sensitive domains: need `HASS_ALLOW_SENSITIVE_DOMAINS`. Checked against the service domain **and** every
-   entity named in the payload, so `script.run` naming `lock.front_door` is still blocked.
-4. `HASS_ALLOWED_DOMAINS`: narrows the surface. It never unlocks a sensitive domain by itself.
+- `lock.*` and `alarm_control_panel.*` (service calls, `set_state`, and configs whose actions touch them)
+- turning cameras, Frigate recording, detection or snapshots **off**
+- `hassio.host_reboot`, `hassio.host_shutdown`, `homeassistant.stop`
+- editing or deleting a protected config item (default `*panic*`)
 
-A blocked call fails with an explanatory error naming the setting that would permit it, e.g.:
+Two grants, each unlocked by an **incantation**: an opener followed by a secret word only the operator knows.
 
-```
-BLOCKED: Domain 'lock' is sensitive and blocked by default. Set HASS_ALLOW_SENSITIVE_DOMAINS=lock (or 'all') to allow it.
-```
+| Grant | Opener | Opens | Lasts | Lights |
+|---|---|---|---|---|
+| **Escalation** | *From the World-Ash I call the unkindness: rise, and see all.* (or *From the World Ash*) | every restricted function | 15 min | every light pulses red; the accent light glows red until it ends |
+| **Override** | *One feather* | one `target`, e.g. `lock.front_door`, `lock` (whole domain), `automation/panic1`, `hassio.host_reboot` | 5 min | the override light pulses red |
+| **Stand down** | *Corvus dormit* (no secret) | ends every grant | n/a | lights fade to a calm blue pulse, then back to how they were |
 
-Notes on the edges:
+The agent passes what the user said to `invoke(incantation, target)`. The secret is compared server-side in
+constant time; 5 wrong attempts seal both tiers for 15 minutes. Grants live in memory, so restarting the add-on
+ends them. An Escalation that times out also gets the blue stand-down. The denylist beats every grant.
 
-- Generic fan-out services (`homeassistant.turn_off`, ...) given an area/device/label target, or no explicit
-  entity ids, could reach sensitive domains without naming them, so they are blocked unless **all** sensitive
-  domains are opted in. Name explicit `entity_id`s, or use a domain-specific service
-  (`light.turn_off` with an `area_id` is fine; it can only reach lights).
-- `fire_event` can trigger arbitrary automations, so it needs the full sensitive opt-in.
-- `set_state` only edits HA's state machine (it does not command a device) but gets the same checks, since a
-  forged lock or alarm state misleads automations and people.
-- **The guard cannot see inside `script.*`, `automation.*`, `scene.*` or `shell_command.*`.** A script can do
-  anything its author wrote. If you do not want the agent running them, leave them out of
-  `HASS_ALLOWED_DOMAINS` or add them to `HASS_DENIED_ENTITIES` (e.g. `script.*`).
+The secret word ends up in chat history whenever it is spoken, so rotate it in the add-on options when it may
+have leaked.
 
 ## Tools
 
@@ -94,13 +97,15 @@ Notes on the edges:
 
 **Config:** `list_config_entries` (`problems_only=true` shows integrations in `setup_error`, `setup_retry` or
 `not_loaded`, with HA's `reason`), `get_config` (stored body of an automation, script or scene),
-`reload_config_entry`, and, with `HASS_ALLOW_CONFIG_WRITES=1`, `save_config` / `delete_config`. Saves go through
+`reload_config_entry`, `save_config` / `delete_config` (unless `HASS_ALLOW_CONFIG_WRITES=0`). Saves go through
 HA's own config API, so HA validates the body and reloads the domain. Every save and delete supports `dry_run`
-and returns `previous` so it can be rolled back by saving it again. The guard refuses protected items
-(`HASS_PROTECTED_CONFIG`), configs naming denylisted entities, and configs whose *actions* touch a sensitive domain
-that is not opted in. Triggers and conditions on a lock, for example, are fine.
+and returns `previous` so it can be rolled back by saving it again. The guard refuses configs naming denylisted
+entities, and treats protected items (`HASS_PROTECTED_CONFIG`) and configs whose *actions* touch a restricted
+domain as restricted (Override `automation/<id>` or Escalation). Triggers and conditions on a lock are fine.
 
-**Write:** `call_service` (the single action path, with `dry_run`), `set_state`, `fire_event`.
+**Write:** `call_service` (the single action path, with `dry_run`), `set_state`, `fire_event`, `create_backup`.
+
+**Elevation:** `invoke` (Escalation, Override or stand-down), `elevation_status`. `ha_status` also reports it.
 
 Listings are compacted (id, state, name, area, a few useful attributes) so they do not flood the agent's
 context; `get_state(full=true)` returns every attribute. Write tools return the entity states that actually
@@ -189,7 +194,10 @@ says credentials should not be passed in URLs. See `docs/SETUP.md`.
 `get_automation_trace` (read) and `create_backup` (write). CLI: `ha check-config`, `ha automation`,
 `ha traces`, `ha trace`, `ha backup`.
 
-Options: `denied_entities`, `allowed_domains`, `allow_sensitive_domains` map to the `HASS_*` variables above.
+Options: `denied_entities`, `allowed_domains`, `allow_sensitive_domains`, `escalation_secret`, `override_secret`,
+`escalation_minutes`, `override_minutes`, `elevation_lights`, `accent_light`, `override_light`, `quiet_areas` and
+`quiet_hours` map to the `HASS_*` variables above. Set both secrets before relying on Override/Escalation; until
+then restricted actions simply stay blocked.
 The add-on reaches HA at `http://homeassistant:8123` on the internal add-on network (`ha_url`).
 
 ## CLI
@@ -229,7 +237,7 @@ wrong; "Cannot reach" means the URL or network is wrong.
 ## Development
 
 ```bash
-uv run pytest          # 106 tests, no network needed
+uv run pytest          # 199 tests, no network needed
 ```
 
 - `tests/conftest.py`: `FakeHA`, an `httpx.MockTransport` fake of the REST API plus a fake WebSocket for the

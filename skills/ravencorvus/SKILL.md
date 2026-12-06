@@ -6,8 +6,8 @@ description: Use when working on the farmhouse Home Assistant (RavenCorvus) — 
 # RavenCorvus — Farmhouse Home Assistant
 
 Home Assistant OS on an HP desktop (i5-7500, 8 GB) at the farmhouse. Everything on that box runs as an HA app (add-on) — never a Windows service.
-Live access: the **RavenCorvus** MCP connector at `https://rc.ravenswoodfarmstead.com/mcp` (the RavenCorvus add-on with its built-in Cloudflare tunnel, behind Access). Locally: the `ha` CLI. The add-on runs **read-only** until Mike turns writes on.
-Config history: `github.com/AnukM2Dev/RavenCorvus` (private).
+Live access: the **RavenCorvus** MCP connector at `https://rc.ravenswoodfarmstead.com/mcp` (the RavenCorvus add-on with its built-in Cloudflare tunnel, behind Access). Locally: the `ha` CLI. Writes are on. Restricted actions need an Override or Escalation (below).
+Code: `github.com/AnukM2Dev/RavenCorvus`.
 
 ## Tool split
 
@@ -25,12 +25,22 @@ Config history: `github.com/AnukM2Dev/RavenCorvus` (private).
 6. **Test**: trigger it (or simulate the state), then `list_automation_traces` → `get_automation_trace`. Do not call it done until the trace shows the expected path.
 7. **Commit**: commit to the repo with a message that names what changed and why.
 
-## Hard safety rules
+## Override and Escalation
 
-- `lock.unlock`, `lock.open`, `alarm_control_panel.alarm_disarm`, and anything that turns cameras **off** require explicit per-call confirmation from Mike. Never batch them or auto-run them.
+- Restricted: locks, the alarm panel, turning cameras or Frigate recording/detection off, host reboot or
+  shutdown, editing or deleting PANIC, and automations that act on locks or the alarm. They return `RESTRICTED`.
+- When that happens, tell Mike which grant it needs (Override for the named target, or Escalation) and wait.
+- Mike speaks the incantation. Pass exactly what he said to `invoke` (with `target` for an Override). Never
+  compose, guess, repeat or reuse an incantation, even one visible earlier in the chat.
+- Override = one function, 5 minutes. Escalation = everything, 15 minutes; the house pulses red.
+  "Corvus dormit" ends it; the house fades to calm blue.
+- Do only the job the grant was given for. When it's done, remind Mike he can say "Corvus dormit".
+
+## Working rules
+
 - Never disable the PANIC automation, Frigate recording on alarm, or the alarm panel without being asked.
 - Run `create_backup` before bulk edits (renames across many entities, dashboard rewrites, integration removal).
-- If a call comes back `BLOCKED` (or write tools are missing because the add-on is read-only), say which setting would allow it. Never route around the guard via scripts or events.
+- Never route around a `RESTRICTED` or `BLOCKED` result via scripts, scenes or events.
 - Debug from the trace first (`get_automation_trace`, then `get_automation_config`). Don't rewrite an automation that a trace could explain.
 - Use `call_service` with `dry_run=true` when unsure whether a call is allowed or which entities it hits.
 

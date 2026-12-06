@@ -7,7 +7,9 @@ setting that would permit them.
 
 from __future__ import annotations
 
+import asyncio
 import re
+import sys
 from typing import Any
 
 from .client import HABadRequestError, HAError, HAClient, HANotFoundError
@@ -21,6 +23,8 @@ from .formatting import (
     summarize_changes,
     tail_text,
 )
+from .elevation import Elevation, ElevationError
+from .lights import LightShow
 from .safety import CONFIG_KINDS, Decision, GuardError, WriteGuard, extract_entity_ids
 
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -34,14 +38,80 @@ class Operations:
     def __init__(self, settings: Settings, client: HAClient | None = None) -> None:
         self.settings = settings
         self.client = client or HAClient(settings)
-        self.guard = WriteGuard(settings)
+        self.elevation = Elevation(settings)
+        self.guard = WriteGuard(settings, self.elevation)
+        self.lights = LightShow(self.client, settings)
+        self._show_lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task] = set()
+        # When true, light shows are awaited inline (tests, CLI) instead of in the background.
+        self.inline_shows = False
 
     async def aclose(self) -> None:
         await self.client.aclose()
 
     # ================================================================== read
     async def ha_status(self) -> dict[str, Any]:
-        return await self.client.status()
+        out = await self.client.status()
+        out["elevation"] = self.elevation.status()
+        return out
+
+    # ================================================================== Override / Escalation
+    async def _show(self, coro) -> None:  # noqa: ANN001
+        async def run() -> None:
+            async with self._show_lock:
+                try:
+                    await coro
+                except Exception as exc:  # noqa: BLE001 - lights never fail a grant
+                    print(f"ravencorvus lights: {exc}", file=sys.stderr)
+
+        if self.inline_shows:
+            await run()
+            return
+        task = asyncio.create_task(run())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _expire_later(self, generation: int, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+        # Only announce if nothing has changed since this grant was made.
+        if self.elevation.generation == generation and not self.elevation.escalated:
+            await self._show(self.lights.stand_down(escalation_ended=True, reason="escalation expired"))
+
+    async def invoke(self, incantation: str, *, target: str | None = None) -> dict[str, Any]:
+        """Speak an incantation: Escalation, Override (with a target) or stand-down."""
+        was_escalated = self.elevation.escalated
+        try:
+            result = self.elevation.invoke(incantation, target)
+        except ElevationError as exc:
+            raise GuardError(str(exc)) from None
+        tier = result["tier"]
+        if tier == "escalation":
+            minutes = result["minutes"]
+            await self._show(self.lights.escalation(minutes))
+            if not self.inline_shows:
+                task = asyncio.create_task(self._expire_later(result["generation"], minutes * 60))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            return {
+                "granted": "escalation",
+                "minutes": minutes,
+                "note": "Every restricted function is open. Say 'Corvus dormit' to end it early.",
+            }
+        if tier == "override":
+            await self._show(self.lights.override(result["scope"], result["minutes"]))
+            return {
+                "granted": "override",
+                "scope": result["scope"],
+                "minutes": result["minutes"],
+                "note": "Only this function is open. Do the one thing it was granted for.",
+            }
+        # stand_down
+        if result["ended"]:
+            await self._show(self.lights.stand_down(escalation_ended=was_escalated))
+        return {"stood_down": True, "had_grants": result["ended"], "elevation": self.elevation.status()}
+
+    def elevation_status(self) -> dict[str, Any]:
+        return self.elevation.status()
 
     async def list_entities(
         self,

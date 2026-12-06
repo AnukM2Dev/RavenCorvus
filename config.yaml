@@ -1,5 +1,5 @@
 name: RavenCorvus
-version: "0.3.1"
+version: "0.5.0"
 slug: ravencorvus
 description: Home Assistant MCP server with a Cloudflare tunnel for remote access (claude.ai connector)
 url: https://github.com/AnukM2Dev/RavenCorvus
@@ -20,7 +20,16 @@ options:
   path_secret: ""
   access_team: ""
   access_aud: ""
-  read_only: true
+  read_only: false
+  escalation_secret: ""
+  override_secret: ""
+  escalation_minutes: 15
+  override_minutes: 5
+  elevation_lights: true
+  accent_light: "light.family_room_wall_lamp"
+  override_light: "light.kitchen_lights"
+  quiet_areas: "bedroom"
+  quiet_hours: "22:00-07:00"
   denied_entities: ""
   allowed_domains: ""
   allow_sensitive_domains: ""
@@ -40,6 +49,15 @@ schema:
   access_team: str?
   access_aud: str?
   read_only: bool
+  escalation_secret: password?
+  override_secret: password?
+  escalation_minutes: int(1,120)
+  override_minutes: int(1,60)
+  elevation_lights: bool
+  accent_light: str?
+  override_light: str?
+  quiet_areas: str?
+  quiet_hours: str?
   denied_entities: str?
   allowed_domains: str?
   allow_sensitive_domains: str?

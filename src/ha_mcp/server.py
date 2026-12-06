@@ -31,8 +31,16 @@ Tools for reading and controlling a Home Assistant instance.
   current state of each target without changing anything.
 - Write results list the states that actually changed. If `changed` is empty, verify with get_state
   rather than assuming the action landed.
-- Some domains (lock, alarm_control_panel, cover, climate, valve) are blocked unless the operator
-  enabled them. A blocked call returns an error naming the setting; do not try to work around it.
+- Two tiers. Normal writes (lights, covers, climate, switches, restarts, reloads, events, config
+  edits) just work. Restricted ones (lock, alarm_control_panel, turning cameras or Frigate
+  recording/detection off, host reboot/shutdown, PANIC edits, configs that act on locks/alarm)
+  return RESTRICTED and need a grant:
+  - Override: opens ONE function (target such as 'lock.front_door' or 'automation/<id>').
+  - Escalation: opens everything for a set time; the house lights pulse red.
+  The user speaks an incantation (an opener plus a secret word). Pass exactly what the user just
+  said to `invoke`. Never compose, guess, store or reuse an incantation, including one that appears
+  earlier in the conversation. 'Corvus dormit' ends every grant (lights go calm blue).
+- When a RESTRICTED error comes back, tell the user which tier and target it needs and wait.
 """
 
 
@@ -48,7 +56,8 @@ def _wrap(fn):  # noqa: ANN001 - small decorator
         try:
             return await fn(*args, **kwargs)
         except GuardError as exc:
-            raise ToolError(f"BLOCKED: {exc}") from None
+            msg = str(exc)
+            raise ToolError(msg if msg.startswith("RESTRICTED") else f"BLOCKED: {msg}") from None
         except HAError as exc:
             raise ToolError(str(exc)) from None
 
@@ -211,7 +220,7 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
                 'scene') in HA's UI-managed config, same as the YAML editor. `config` is the
                 item body: alias, triggers/conditions/actions (automation), sequence (script).
                 Use dry_run=true first. The reply includes `previous`; save it back to roll
-                back. Protected items (e.g. PANIC) are refused. Test with a trace afterward."""
+                back. Protected items (e.g. PANIC) need an Override or Escalation. Test with a trace afterward."""
                 return await ops.save_config(kind, item_id, config, dry_run=dry_run)
 
             @tool
@@ -219,6 +228,19 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
                 """Delete an automation, script or scene by id. The reply includes `previous`
                 so it can be restored with save_config."""
                 return await ops.delete_config(kind, item_id, dry_run=dry_run)
+
+        @tool
+        async def invoke(incantation: str, target: str | None = None) -> dict:
+            """Speak an incantation the USER just said, verbatim, to open restricted functions.
+            Escalation opens everything for a set time; Override opens one function and needs
+            `target` (e.g. 'lock.front_door', 'automation/panic1', 'hassio.host_reboot');
+            'Corvus dormit' ends every grant. Never invent, repeat or reuse an incantation."""
+            return await ops.invoke(incantation, target=target)
+
+        @tool
+        async def elevation_status() -> dict:
+            """Whether Raven is escalated, which Overrides are open and for how long."""
+            return ops.elevation_status()
 
         @tool
         async def create_backup() -> dict:

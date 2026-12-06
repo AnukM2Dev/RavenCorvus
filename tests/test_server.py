@@ -24,7 +24,10 @@ READ_TOOLS = {
     "get_config",
 }
 # save_config/delete_config only register with HASS_ALLOW_CONFIG_WRITES (see test_config_writes.py)
-WRITE_TOOLS = {"call_service", "set_state", "fire_event", "create_backup", "reload_config_entry"}
+WRITE_TOOLS = {
+    "call_service", "set_state", "fire_event", "create_backup", "reload_config_entry",
+    "save_config", "delete_config", "invoke", "elevation_status",
+}
 
 
 def payload(result):
@@ -91,7 +94,7 @@ async def test_write_tool_roundtrip_reports_change(make_ops):
 
 async def test_blocked_write_surfaces_as_tool_error_naming_setting(make_ops, ha):
     server = build_server(make_ops())
-    with pytest.raises(ToolError, match=r"BLOCKED.*HASS_ALLOW_SENSITIVE_DOMAINS"):
+    with pytest.raises(ToolError, match=r"RESTRICTED.*Override"):
         await server.call_tool(
             "call_service",
             {"domain": "lock", "service": "unlock", "data": {"entity_id": "lock.front_door"}},

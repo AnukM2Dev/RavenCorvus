@@ -28,8 +28,8 @@ def test_read_only_blocks_everything_and_names_setting():
 def test_sensitive_domains_blocked_by_service_domain(domain):
     d = guard().check_service(domain, "anything", {})
     assert not d.allowed
-    assert "HASS_ALLOW_SENSITIVE_DOMAINS" in d.reason
-    assert domain in d.reason
+    assert "RESTRICTED" in d.reason
+    assert f"{domain}.*" in d.reason
 
 
 def test_sensitive_domain_blocked_via_entity_even_on_other_service_domain():
@@ -86,9 +86,11 @@ def test_allowed_domains_does_not_unlock_sensitive():
     assert not g.check_service("lock", "unlock", {"entity_id": "lock.front_door"}).allowed
 
 
-def test_fan_out_service_with_area_target_is_blocked_by_default():
-    d = guard().check_service("homeassistant", "turn_off", {"area_id": "kitchen"})
-    assert not d.allowed and "area/device/label" in d.reason
+def test_restart_and_fan_out_are_normal_writes():
+    g = guard()
+    assert g.check_service("homeassistant", "restart", {}).allowed
+    assert g.check_service("homeassistant", "reload_all", {}).allowed
+    assert g.check_service("homeassistant", "turn_off", {"area_id": "kitchen"}).allowed
 
 
 def test_fan_out_service_with_named_entities_is_judged_by_those_entities():
@@ -97,11 +99,10 @@ def test_fan_out_service_with_named_entities_is_judged_by_those_entities():
     assert not g.check_service("homeassistant", "turn_off", {"entity_id": "lock.front_door"}).allowed
 
 
-def test_fan_out_with_entity_and_area_is_still_blind():
-    d = guard().check_service(
-        "homeassistant", "turn_off", {"entity_id": "light.kitchen", "area_id": "kitchen"}
-    )
-    assert not d.allowed
+def test_cover_and_climate_are_normal():
+    g = guard()
+    assert g.check_service("cover", "open_cover", {"entity_id": "cover.garage"}).allowed
+    assert g.check_service("climate", "set_temperature", {"entity_id": "climate.hall"}).allowed
 
 
 def test_fan_out_allowed_once_all_sensitive_domains_opted_in():
@@ -120,10 +121,9 @@ def test_set_state_applies_same_checks():
     assert not guard(read_only=True).check_set_state("input_boolean.guest").allowed
 
 
-def test_fire_event_needs_full_opt_in():
-    assert not guard().check_fire_event("my_event").allowed
-    assert not guard(read_only=True, allow_sensitive=DEFAULT_SENSITIVE_DOMAINS).check_fire_event("e").allowed
-    assert guard(allow_sensitive=DEFAULT_SENSITIVE_DOMAINS).check_fire_event("e").allowed
+def test_fire_event_is_normal_unless_read_only():
+    assert guard().check_fire_event("my_event").allowed
+    assert not guard(read_only=True).check_fire_event("e").allowed
 
 
 def test_extract_entity_ids_shapes():

@@ -53,9 +53,9 @@ async def test_reload_blocked_when_read_only_or_denied(make_ops, ha):
 
 
 # ----------------------------------------------------------------- save/delete
-async def test_config_writes_off_by_default(make_ops, ha):
+async def test_config_writes_can_be_turned_off(make_ops, ha):
     with pytest.raises(GuardError, match="HASS_ALLOW_CONFIG_WRITES"):
-        await make_ops().save_config("automation", "wd1", WATCHDOG)
+        await make_ops(allow_config_writes=False).save_config("automation", "wd1", WATCHDOG)
     assert ("automation", "wd1") not in ha.config_items
 
 
@@ -85,18 +85,18 @@ async def test_dry_run_changes_nothing(writable, ha):
 
 async def test_panic_items_are_protected_by_id_and_alias(writable, ha):
     ops = writable()
-    with pytest.raises(GuardError, match="protected"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await ops.save_config("automation", "panic1", WATCHDOG)  # existing, by id
-    with pytest.raises(GuardError, match="protected"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await ops.save_config("automation", "new9", {**WATCHDOG, "alias": "PANIC lights"})
-    with pytest.raises(GuardError, match="protected"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await ops.delete_config("automation", "panic1")
     assert ("automation", "panic1") in ha.config_items
 
 
 async def test_protected_patterns_are_operator_configurable(writable, ha):
     ops = writable(protected_config=frozenset({"night*"}))
-    with pytest.raises(GuardError, match="protected"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await ops.save_config("automation", "night1", WATCHDOG)
     # default PANIC pattern replaced, so PANIC is now editable: operator's call
     out = await ops.save_config("automation", "panic1", WATCHDOG, dry_run=True)
@@ -105,7 +105,7 @@ async def test_protected_patterns_are_operator_configurable(writable, ha):
 
 async def test_sensitive_actions_blocked_until_opted_in(writable, ha):
     unlock = {"alias": "Let me in", "actions": [{"action": "lock.unlock", "target": {"entity_id": "lock.front_door"}}]}
-    with pytest.raises(GuardError, match="HASS_ALLOW_SENSITIVE_DOMAINS=lock"):
+    with pytest.raises(GuardError, match="RESTRICTED"):
         await writable().save_config("automation", "u1", unlock)
     out = await writable(allow_sensitive=frozenset({"lock"})).save_config("automation", "u1", unlock)
     assert out["saved"] == "automation/u1"
@@ -157,8 +157,9 @@ async def test_server_registers_config_tools_by_setting(make_ops):
 
     base = await names(make_ops())
     assert {"list_config_entries", "get_config", "reload_config_entry"} <= base
-    assert "save_config" not in base and "delete_config" not in base
-    assert {"save_config", "delete_config"} <= await names(make_ops(allow_config_writes=True))
+    assert {"save_config", "delete_config"} <= base  # on by default now
+    off = await names(make_ops(allow_config_writes=False))
+    assert "save_config" not in off and "delete_config" not in off
     ro = await names(make_ops(read_only=True, allow_config_writes=True))
     assert "reload_config_entry" not in ro and "save_config" not in ro
     assert {"list_config_entries", "get_config"} <= ro

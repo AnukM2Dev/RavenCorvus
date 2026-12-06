@@ -46,6 +46,16 @@ fi
 export HASS_DENIED_ENTITIES="$(opt denied_entities)"
 export HASS_ALLOWED_DOMAINS="$(opt allowed_domains)"
 export HASS_ALLOW_SENSITIVE_DOMAINS="$(opt allow_sensitive_domains)"
+# Override / Escalation. Secrets go through the environment only, never the process list.
+export HASS_ESCALATION_SECRET="$(opt escalation_secret)"
+export HASS_OVERRIDE_SECRET="$(opt override_secret)"
+export HASS_ESCALATION_MINUTES="$(opt escalation_minutes)"
+export HASS_OVERRIDE_MINUTES="$(opt override_minutes)"
+[ "$(opt elevation_lights)" = "false" ] && export HASS_ELEVATION_LIGHTS=0
+export HASS_ACCENT_LIGHT="$(opt accent_light)"
+export HASS_OVERRIDE_LIGHT="$(opt override_light)"
+export HASS_QUIET_AREAS="$(opt quiet_areas)"
+export HASS_QUIET_HOURS="$(opt quiet_hours)"
 
 if [ -n "${HA_MCP_ACCESS_TEAM:-}" ]; then
   echo "Auth: Cloudflare Access (${ACCESS_TEAM}). Connector URL: https://${HOST}/mcp"
@@ -54,7 +64,9 @@ else
   echo "Auth: path secret. Connector URL (keep private): https://${HOST}/${SECRET}/mcp"
   echo "Tip: set access_team/access_aud to sign in through Cloudflare Access instead."
 fi
-if [ "${HASS_READ_ONLY:-}" = "1" ]; then echo "Mode: READ-ONLY"; else echo "Mode: READ/WRITE (guard active)"; fi
+if [ "${HASS_READ_ONLY:-}" = "1" ]; then echo "Mode: READ-ONLY"; else echo "Mode: READ/WRITE (restricted tier needs Override/Escalation)"; fi
+[ -n "$HASS_ESCALATION_SECRET" ] && echo "Escalation: configured" || echo "Escalation: not configured (set escalation_secret)"
+[ -n "$HASS_OVERRIDE_SECRET" ] && echo "Override: configured" || echo "Override: not configured (set override_secret)"
 
 ha-mcp --transport http --host 127.0.0.1 --port 8787 &
 MCP_PID=$!

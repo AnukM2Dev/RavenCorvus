@@ -92,6 +92,7 @@ class FakeHA:
              "supports_unload": True, "disabled_by": "user", "reason": None},
         ]
         self.reloaded: list[str] = []
+        self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
         # (kind, id) -> stored config body
         self.config_items: dict[tuple[str, str], dict[str, Any]] = {
             ("automation", "panic1"): {"alias": "PANIC - sound alarm", "actions": []},
@@ -243,6 +244,9 @@ class FakeHA:
         return httpx.Response(404, text=f"no route {method} {path}")
 
     def _service(self, domain: str, service: str, request: httpx.Request) -> httpx.Response:
+        self.service_calls.append((domain, service, json.loads(request.content or b"{}")))
+        if domain in ("scene", "logbook", "persistent_notification"):
+            return httpx.Response(200, json=[])
         if domain in ("backup", "hassio"):
             if (domain, service) not in self.backup_services:
                 return httpx.Response(400, json={"message": f"Service {domain}.{service} not found."})
