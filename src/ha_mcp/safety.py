@@ -237,6 +237,24 @@ class WriteGuard:
                     scopes.append(low)
         return self._gate(f"{verb} of {kind} '{item_id}' is restricted", scopes)
 
+    def check_maintenance(
+        self, what: str, *, scopes: Iterable[str] = (), names: Iterable[str] = ()
+    ) -> Decision:
+        """Generic guard for maintenance writes (add-ons, registries, flows, files).
+
+        ``names`` are matched against the denylist (e.g. 'addon.core_adguard',
+        'config_entry.tuya'); ``scopes`` are restricted scopes that need a grant.
+        """
+        if self.s.read_only:
+            return self._block(f"Writes are disabled: HASS_READ_ONLY is set ({what}).")
+        for name in names:
+            pattern = self._denied(name)
+            if pattern:
+                return self._block(
+                    f"'{name}' is on the denylist (HASS_DENIED_ENTITIES matches '{pattern}')."
+                )
+        return self._gate(what, list(scopes))
+
     def check_config_entry_reload(self, domain: str) -> Decision:
         if self.s.read_only:
             return self._block("Writes are disabled: HASS_READ_ONLY is set.")

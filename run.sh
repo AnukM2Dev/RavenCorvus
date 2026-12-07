@@ -14,6 +14,7 @@ SECRET="$(opt path_secret)"
 if [ "$(opt use_supervisor_api)" != "false" ] && [ -n "${SUPERVISOR_TOKEN:-}" ]; then
   HA_URL="http://supervisor/core"
   HA_TOKEN="$SUPERVISOR_TOKEN"
+  export HASS_SUPERVISOR_URL="http://supervisor"
 else
   HA_URL="$(opt ha_url)"
 fi
@@ -56,6 +57,8 @@ export HASS_ACCENT_LIGHT="$(opt accent_light)"
 export HASS_OVERRIDE_LIGHT="$(opt override_light)"
 export HASS_QUIET_AREAS="$(opt quiet_areas)"
 export HASS_QUIET_HOURS="$(opt quiet_hours)"
+# HA config folder (mapped by config.yaml) for the file tools.
+[ -d /homeassistant ] && export HASS_CONFIG_DIR=/homeassistant
 
 if [ -n "${HA_MCP_ACCESS_TEAM:-}" ]; then
   echo "Auth: Cloudflare Access (${ACCESS_TEAM}). Connector URL: https://${HOST}/mcp"

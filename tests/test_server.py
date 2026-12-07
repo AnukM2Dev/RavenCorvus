@@ -22,11 +22,20 @@ READ_TOOLS = {
     "get_automation_trace",
     "list_config_entries",
     "get_config",
+    "health_report",
+    "list_dashboards",
+    "get_dashboard",
 }
+SUPERVISOR_READ = {"list_addons", "addon_info", "addon_logs", "system_logs", "backup_status"}
+SUPERVISOR_WRITE = {"addon_action", "host_action"}
+FILE_READ = {"list_files", "read_file"}
+FILE_WRITE = {"write_file", "restore_file"}
 # save_config/delete_config only register with HASS_ALLOW_CONFIG_WRITES (see test_config_writes.py)
 WRITE_TOOLS = {
     "call_service", "set_state", "fire_event", "create_backup", "reload_config_entry",
     "save_config", "delete_config", "invoke", "elevation_status",
+    "integration_flow", "set_integration_enabled", "delete_integration", "update_entity",
+    "update_device", "remove_device", "helper", "save_dashboard", "raw_api",
 }
 
 
@@ -50,6 +59,13 @@ async def tool_names(server) -> set[str]:
 async def test_full_surface_registered(make_ops):
     names = await tool_names(build_server(make_ops()))
     assert names == READ_TOOLS | WRITE_TOOLS
+
+
+async def test_supervisor_and_file_tools_register_only_when_configured(make_ops, tmp_path):
+    names = await tool_names(build_server(make_ops(supervisor_url="http://supervisor.test", config_dir=str(tmp_path))))
+    assert names == READ_TOOLS | WRITE_TOOLS | SUPERVISOR_READ | SUPERVISOR_WRITE | FILE_READ | FILE_WRITE
+    ro = await tool_names(build_server(make_ops(read_only=True, supervisor_url="http://supervisor.test", config_dir=str(tmp_path))))
+    assert ro == READ_TOOLS | SUPERVISOR_READ | FILE_READ
 
 
 async def test_read_only_removes_write_tools_entirely(make_ops):

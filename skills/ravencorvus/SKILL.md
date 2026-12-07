@@ -36,6 +36,15 @@ Code: `github.com/AnukM2Dev/RavenCorvus`.
   "Corvus dormit" ends it; the house fades to calm blue.
 - Do only the job the grant was given for. When it's done, remind Mike he can say "Corvus dormit".
 
+## Maintenance
+
+- Start with `health_report`. Integration stuck in `setup_retry` or on an old IP: read its logs,
+  then `integration_flow(entry_id, kind='reconfigure')` (or `'options'`) to fix the host in place.
+- AdGuard bound to 127.0.0.1 after a reboot: `addon_logs` to confirm, then `addon_action(slug, 'restart')`.
+- `create_backup` runs in the background now; follow it with `backup_status`.
+- File edits need an Override for that exact file (`file:configuration.yaml`). The old version is
+  backed up automatically; restore with `restore_file` if `check_config` says invalid.
+
 ## Working rules
 
 - Never disable the PANIC automation, Frigate recording on alarm, or the alarm panel without being asked.

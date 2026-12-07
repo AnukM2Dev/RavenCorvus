@@ -107,6 +107,21 @@ domain as restricted (Override `automation/<id>` or Escalation). Triggers and co
 
 **Elevation:** `invoke` (Escalation, Override or stand-down), `elevation_status`. `ha_status` also reports it.
 
+**Maintenance (0.6.0):**
+
+| Area | Tools | Notes |
+|---|---|---|
+| Health | `health_report` | Unavailable/unknown entities grouped by integration, integrations not loaded, open Repairs |
+| Integrations | `integration_flow`, `set_integration_enabled`, `delete_integration` | `integration_flow` drives the Configure (options) or Reconfigure (host/IP) dialog step by step. Deleting is restricted (`config_entry/<entry_id>`) |
+| Registries | `update_entity`, `update_device`, `remove_device` | Rename, re-area, enable/disable, hide, change entity_id; remove dead devices |
+| Helpers | `helper` | list/create/update/delete input_*, counter, timer, schedule |
+| Dashboards | `list_dashboards`, `get_dashboard`, `save_dashboard` | Save returns `previous` |
+| Add-ons (Supervisor) | `list_addons`, `addon_info`, `addon_logs`, `addon_action`, `system_logs` | Needs `HASS_SUPERVISOR_URL` (set automatically in the add-on, `hassio_role: manager`) |
+| Host | `host_action` | reboot/shutdown, restricted (`hassio.host_reboot`) |
+| Backups | `create_backup`, `backup_status` | Full backup in the background via the Supervisor, so it no longer times out |
+| Files | `list_files`, `read_file`, `write_file`, `restore_file` | Needs `HASS_CONFIG_DIR` (the add-on maps `/homeassistant`). Writes are restricted per file (`file:configuration.yaml`), backed up to `.ravencorvus_backups/` first and followed by `check_config`. Reading `secrets.yaml`/`.storage` is restricted too |
+| Escape hatch | `raw_api` | Direct WebSocket/REST/Supervisor call, restricted (`raw.api`) |
+
 Listings are compacted (id, state, name, area, a few useful attributes) so they do not flood the agent's
 context; `get_state(full=true)` returns every attribute. Write tools return the entity states that actually
 changed (`from` -> `to`). An empty `changed` list is reported explicitly so the agent verifies with
@@ -237,7 +252,7 @@ wrong; "Cannot reach" means the URL or network is wrong.
 ## Development
 
 ```bash
-uv run pytest          # 199 tests, no network needed
+uv run pytest          # 221 tests, no network needed
 ```
 
 - `tests/conftest.py`: `FakeHA`, an `httpx.MockTransport` fake of the REST API plus a fake WebSocket for the

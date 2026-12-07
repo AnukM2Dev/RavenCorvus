@@ -1,6 +1,6 @@
 [project]
 name = "ravencorvus"
-version = "0.5.0"
+version = "0.6.0"
 description = "MCP server and CLI for Home Assistant (REST + WebSocket) with an operator-controlled write guard"
 readme = "README.md"
 requires-python = ">=3.11"
