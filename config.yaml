@@ -1,5 +1,5 @@
 name: RavenCorvus
-version: "0.5.0"
+version: "0.6.0"
 slug: ravencorvus
 description: Home Assistant MCP server with a Cloudflare tunnel for remote access (claude.ai connector)
 url: https://github.com/AnukM2Dev/RavenCorvus
@@ -10,6 +10,14 @@ startup: services
 boot: auto
 init: false
 homeassistant_api: true
+# Supervisor access (add-on restarts/logs, host, background backups). "manager" is enough;
+# it cannot change add-on security settings or wipe disks.
+hassio_api: true
+hassio_role: manager
+# The HA config folder, for the file tools (writes need an Override or Escalation).
+map:
+  - type: homeassistant_config
+    read_only: false
 # No ports are exposed: cloudflared makes an outbound connection, and ha-mcp listens on 127.0.0.1 only.
 options:
   tunnel_token: ""

@@ -102,6 +102,9 @@ class Settings:
     override_light: str = "light.kitchen_lights"
     quiet_areas: frozenset[str] = frozenset({"bedroom"})  # substring of an area name
     quiet_hours: str = "22:00-07:00"
+    # ---- Maintenance
+    supervisor_url: str = ""  # e.g. http://supervisor inside the add-on; empty = no Supervisor tools
+    config_dir: str = ""  # HA config folder mounted in the add-on (/homeassistant); empty = no file tools
 
     @property
     def sensitive_domains(self) -> frozenset[str]:  # backwards-compatible name
@@ -188,4 +191,6 @@ class Settings:
                 _csv("HASS_QUIET_AREAS") if "HASS_QUIET_AREAS" in os.environ else frozenset({"bedroom"})
             ),
             quiet_hours=os.environ.get("HASS_QUIET_HOURS", "22:00-07:00").strip(),
+            supervisor_url=os.environ.get("HASS_SUPERVISOR_URL", "").strip().rstrip("/"),
+            config_dir=os.environ.get("HASS_CONFIG_DIR", "").strip().rstrip("/"),
         )

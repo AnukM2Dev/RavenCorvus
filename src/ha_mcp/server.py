@@ -41,6 +41,10 @@ Tools for reading and controlling a Home Assistant instance.
   said to `invoke`. Never compose, guess, store or reuse an incantation, including one that appears
   earlier in the conversation. 'Corvus dormit' ends every grant (lights go calm blue).
 - When a RESTRICTED error comes back, tell the user which tier and target it needs and wait.
+- Maintenance: start with health_report. Fix integrations in place with integration_flow
+  (options / reconfigure), reload_config_entry, set_integration_enabled. Add-ons: list_addons,
+  addon_logs, addon_action. Registry cleanup: update_entity, update_device, remove_device.
+  Take create_backup before bulk changes. raw_api covers anything else (restricted).
 """
 
 
@@ -201,6 +205,64 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
         its entity, not the entity_id."""
         return await ops.get_config_item(kind, item_id)
 
+    # ------------------------------------------------------------------ maintenance (read)
+    @tool
+    async def health_report(top: int = 15) -> dict:
+        """One-call health sweep: unavailable/unknown entities grouped by integration (worst
+        first), integrations that are not loaded (setup_retry, setup_error, ...) with HA's
+        reason, and open Repairs issues. Start here when something 'needs reconnecting'."""
+        return await ops.health_report(top=top)
+
+    @tool
+    async def list_dashboards() -> list:
+        """List Lovelace dashboards (url_path None = the default Overview)."""
+        return await ops.dashboards()
+
+    @tool
+    async def get_dashboard(url_path: str | None = None) -> dict:
+        """Full config of one dashboard (views, cards). url_path None = default Overview."""
+        return await ops.get_dashboard(url_path)
+
+    if settings.supervisor_url:
+
+        @tool
+        async def list_addons() -> list:
+            """Installed add-ons (apps) with state, version and whether an update is waiting."""
+            return await ops.list_addons()
+
+        @tool
+        async def addon_info(slug: str) -> dict:
+            """Details of one add-on: state, version, boot/watchdog/auto-update settings."""
+            return await ops.addon_info(slug)
+
+        @tool
+        async def addon_logs(slug: str, lines: int = 100) -> str:
+            """Last `lines` lines of an add-on's log, e.g. slug='a0d7b954_adguard'."""
+            return await ops.addon_logs(slug, lines=lines)
+
+        @tool
+        async def system_logs(source: str = "core", lines: int = 100) -> str:
+            """Last lines of a system log: core, supervisor, host, dns, audio, multicast, observer."""
+            return await ops.system_logs(source, lines=lines)
+
+        @tool
+        async def backup_status(job_id: str | None = None) -> dict:
+            """The 5 most recent backups, plus progress of a running backup job if job_id is given."""
+            return await ops.backup_status(job_id=job_id)
+
+    if settings.config_dir:
+
+        @tool
+        async def list_files(path: str = "") -> dict:
+            """List a folder inside the Home Assistant config directory ('' = top level)."""
+            return await ops.list_files(path)
+
+        @tool
+        async def read_file(path: str) -> dict:
+            """Read a text file from the HA config directory, e.g. 'configuration.yaml' or
+            'packages/lights.yaml'. secrets.yaml and .storage need an Override or Escalation."""
+            return await ops.read_file(path)
+
     # ------------------------------------------------------------------ write
     if not settings.read_only:
 
@@ -244,7 +306,7 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
 
         @tool
         async def create_backup() -> dict:
-            """Start a Home Assistant backup using HA's own backup settings. Do this before bulk
+            """Start a full backup in the background (check it with backup_status). Do this before bulk
             edits (mass renames, dashboard rewrites, removing integrations)."""
             return await ops.create_backup()
 
@@ -275,6 +337,117 @@ def build_server(ops: Operations | None = None, settings: Settings | None = None
         async def fire_event(event_type: str, data: dict | None = None) -> dict:
             """Fire an event on the Home Assistant event bus (can trigger automations)."""
             return await ops.fire_event(event_type, data=data)
+
+        # -------------------------------------------------------------- maintenance (write)
+        @tool
+        async def integration_flow(
+            entry_id: str,
+            kind: str = "options",
+            flow_id: str | None = None,
+            user_input: dict | None = None,
+            abort: bool = False,
+        ) -> dict:
+            """Change an integration's settings the way the UI does. kind='options' (Configure
+            button) or 'reconfigure' (new host/IP/credentials). Call once without flow_id to start:
+            you get the step's `fields`. Call again with flow_id and user_input to submit. Repeat
+            until result='saved' or type='abort'. abort=true cancels a flow."""
+            return await ops.integration_flow(
+                entry_id, kind=kind, flow_id=flow_id, user_input=user_input, abort=abort
+            )
+
+        @tool
+        async def set_integration_enabled(entry_id: str, enabled: bool) -> dict:
+            """Enable or disable an integration (config entry)."""
+            return await ops.set_integration_enabled(entry_id, enabled)
+
+        @tool
+        async def delete_integration(entry_id: str, dry_run: bool = False) -> dict:
+            """Delete an integration (config entry). Restricted: needs an Override for
+            'config_entry/<entry_id>' or an Escalation. Take a backup first."""
+            return await ops.delete_integration(entry_id, dry_run=dry_run)
+
+        @tool
+        async def update_entity(
+            entity_id: str,
+            name: str | None = None,
+            area_id: str | None = None,
+            new_entity_id: str | None = None,
+            enabled: bool | None = None,
+            hidden: bool | None = None,
+            icon: str | None = None,
+        ) -> dict:
+            """Edit an entity in the registry: display name ('' resets), area, entity_id rename,
+            enable/disable, hide, icon. Only the fields you pass change."""
+            return await ops.update_entity(
+                entity_id, name=name, area_id=area_id, new_entity_id=new_entity_id,
+                enabled=enabled, hidden=hidden, icon=icon,
+            )
+
+        @tool
+        async def update_device(
+            device_id: str, name: str | None = None, area_id: str | None = None, enabled: bool | None = None
+        ) -> dict:
+            """Edit a device: name, area, enable/disable. device_id comes from list_devices."""
+            return await ops.update_device(device_id, name=name, area_id=area_id, enabled=enabled)
+
+        @tool
+        async def remove_device(device_id: str, dry_run: bool = False) -> dict:
+            """Remove a dead device from the integrations that still list it."""
+            return await ops.remove_device(device_id, dry_run=dry_run)
+
+        @tool
+        async def helper(
+            domain: str, action: str, helper_id: str | None = None, config: dict | None = None
+        ) -> dict:
+            """List, create, update or delete UI helpers. domain: input_boolean, input_number,
+            input_select, input_text, input_datetime, input_button, counter, timer, schedule.
+            create: config={'name': 'Guest mode', 'icon': 'mdi:account'}. update/delete need
+            helper_id (the 'id' from action='list')."""
+            return await ops.helper(domain, action, helper_id=helper_id, config=config)
+
+        @tool
+        async def save_dashboard(config: dict, url_path: str | None = None, dry_run: bool = False) -> dict:
+            """Replace a dashboard's whole config (get_dashboard first and edit that). Returns
+            `previous` so it can be restored."""
+            return await ops.save_dashboard(config, url_path=url_path, dry_run=dry_run)
+
+        @tool
+        async def raw_api(
+            kind: str, path_or_type: str, method: str = "GET", payload: dict | None = None
+        ) -> Any:
+            """Escape hatch for anything the other tools lack: kind='ws' (path_or_type is the
+            WebSocket command type), 'rest' (path under /api) or 'supervisor' (path like
+            '/network/info'). Restricted: needs an Override for 'raw.api' or an Escalation."""
+            return await ops.raw_api(kind, path_or_type=path_or_type, method=method, payload=payload)
+
+        if settings.supervisor_url:
+
+            @tool
+            async def addon_action(slug: str, action: str) -> dict:
+                """start, stop, restart, update or rebuild an add-on, e.g. restart AdGuard when it
+                bound to 127.0.0.1 after a reboot."""
+                return await ops.addon_action(slug, action)
+
+            @tool
+            async def host_action(action: str) -> dict:
+                """Reboot or shut down the Raven host. Restricted: Override 'hassio.host_reboot' /
+                'hassio.host_shutdown' or Escalation. Prefer homeassistant.restart for HA itself."""
+                return await ops.host_action(action)
+
+        if settings.config_dir:
+
+            @tool
+            async def write_file(path: str, content: str, dry_run: bool = False) -> dict:
+                """Write a whole file in the HA config directory. Restricted: needs an Override
+                for 'file:<path>' (e.g. 'file:configuration.yaml') or an Escalation. The old file
+                is backed up first and YAML is checked afterwards; restore with restore_file."""
+                return await ops.write_file(path, content, dry_run=dry_run)
+
+            @tool
+            async def restore_file(path: str, backup: str) -> dict:
+                """Put a backup made by write_file back (backup path from write_file's reply).
+                Restricted like write_file."""
+                return await ops.restore_file(path, backup)
 
     return mcp
 

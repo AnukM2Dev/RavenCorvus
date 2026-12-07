@@ -367,6 +367,73 @@ class HAClient:
     async def delete_config_item(self, kind: str, item_id: str) -> Any:
         return await self._json("DELETE", f"/config/{kind}/config/{quote(item_id, safe='')}")
 
+    # ------------------------------------------------------------------ config flows (options / reconfigure)
+    async def options_flow_start(self, entry_id: str) -> dict[str, Any]:
+        return await self._json(
+            "POST", "/config/config_entries/options/flow",
+            json={"handler": entry_id, "show_advanced_options": True},
+        )
+
+    async def options_flow_step(self, flow_id: str, user_input: dict[str, Any]) -> dict[str, Any]:
+        return await self._json(
+            "POST", f"/config/config_entries/options/flow/{quote(flow_id, safe='')}", json=user_input
+        )
+
+    async def config_flow_start(self, domain: str, entry_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"handler": domain, "show_advanced_options": True}
+        if entry_id:
+            body["entry_id"] = entry_id  # with an entry id HA starts its reconfigure flow
+        return await self._json("POST", "/config/config_entries/flow", json=body)
+
+    async def config_flow_step(self, flow_id: str, user_input: dict[str, Any]) -> dict[str, Any]:
+        return await self._json(
+            "POST", f"/config/config_entries/flow/{quote(flow_id, safe='')}", json=user_input
+        )
+
+    async def flow_abort(self, kind: str, flow_id: str) -> Any:
+        base = "/config/config_entries/options/flow" if kind == "options" else "/config/config_entries/flow"
+        return await self._json("DELETE", f"{base}/{quote(flow_id, safe='')}")
+
+    async def delete_config_entry(self, entry_id: str) -> Any:
+        return await self._json("DELETE", f"/config/config_entries/entry/{quote(entry_id, safe='')}")
+
+    async def set_config_entry_disabled(self, entry_id: str, disabled: bool) -> Any:
+        return await self.ws_command(
+            "config_entries/disable", entry_id=entry_id, disabled_by="user" if disabled else None
+        )
+
+    # ------------------------------------------------------------------ Supervisor
+    async def supervisor(self, method: str, path: str, *, text: bool = False, **kwargs: Any) -> Any:
+        """Call the Supervisor API (add-ons, host, backups, logs). Needs HASS_SUPERVISOR_URL."""
+        base = self.settings.supervisor_url
+        if not base:
+            raise HAError("Supervisor access is not configured (HASS_SUPERVISOR_URL is empty).")
+        url = f"{base}{path}"
+        try:
+            resp = await self._http.request(method, url, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise HAConnectionError(f"Timed out talking to the Supervisor ({path})") from exc
+        except httpx.TransportError as exc:
+            raise HAConnectionError(f"Cannot reach the Supervisor: {exc}") from exc
+        if resp.status_code >= 400:
+            try:
+                msg = resp.json().get("message")
+            except (json.JSONDecodeError, AttributeError):
+                msg = None
+            if msg and resp.status_code in (400, 403, 404):
+                raise HABadRequestError(f"Supervisor {resp.status_code}: {msg}")
+            _raise_for_status(resp)
+        if text:
+            return resp.text
+        if not resp.content:
+            return None
+        body = resp.json()
+        if isinstance(body, dict) and "result" in body:
+            if body.get("result") != "ok":
+                raise HAError(f"Supervisor error: {body.get('message')}")
+            return body.get("data")
+        return body
+
     # ------------------------------------------------------------------ registries
     async def list_areas(self) -> list[dict[str, Any]]:
         return await self.ws_command("config/area_registry/list")

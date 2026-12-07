@@ -25,6 +25,7 @@ from .formatting import (
 )
 from .elevation import Elevation, ElevationError
 from .lights import LightShow
+from .maintenance import MaintenanceOps
 from .safety import CONFIG_KINDS, Decision, GuardError, WriteGuard, extract_entity_ids
 
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -34,7 +35,7 @@ def _tokens(text: str) -> list[str]:
     return _TOKEN.findall(text.lower())
 
 
-class Operations:
+class Operations(MaintenanceOps):
     def __init__(self, settings: Settings, client: HAClient | None = None) -> None:
         self.settings = settings
         self.client = client or HAClient(settings)
@@ -484,7 +485,7 @@ class Operations:
             "note": "set_state only edits Home Assistant's state machine; it does not command the device.",
         }
 
-    async def create_backup(self) -> dict[str, Any]:
+    async def _create_backup_via_service(self) -> dict[str, Any]:
         """Ask Home Assistant to make a backup using its own backup settings."""
         attempts = [("backup", "create_automatic"), ("hassio", "backup_full")]
         last: Exception | None = None

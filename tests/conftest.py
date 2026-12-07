@@ -93,6 +93,14 @@ class FakeHA:
         ]
         self.reloaded: list[str] = []
         self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.ws_extra: dict[str, Any] = {}  # type -> result, or callable(msg) -> result
+        self.ws_sent: list[dict[str, Any]] = []
+        self.supervisor_calls: list[tuple[str, str, Any]] = []
+        self.addons = [
+            {"slug": "a0d7b954_adguard", "name": "AdGuard Home", "state": "started",
+             "version": "6.3.2", "update_available": False},
+        ]
+        self.rest_extra: dict[tuple[str, str], Any] = {}  # (method, path) -> json body
         # (kind, id) -> stored config body
         self.config_items: dict[tuple[str, str], dict[str, Any]] = {
             ("automation", "panic1"): {"alias": "PANIC - sound alarm", "actions": []},
@@ -131,9 +139,15 @@ class FakeHA:
 
         path = request.url.path
         method = request.method
+        if request.url.host == "supervisor.test":
+            return self._supervisor(method, path, request)
         assert path.startswith("/api"), path
         path = path[len("/api") :]
 
+        if (method, path) in self.rest_extra:
+            body = self.rest_extra[(method, path)]
+            body = body(json.loads(request.content or b"null")) if callable(body) else body
+            return httpx.Response(200, json=body)
         if path == "/config" and method == "GET":
             return httpx.Response(
                 200,
@@ -243,6 +257,36 @@ class FakeHA:
             return httpx.Response(200, json={"message": "Event fired."})
         return httpx.Response(404, text=f"no route {method} {path}")
 
+    def _supervisor(self, method: str, path: str, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        self.supervisor_calls.append((method, path, body))
+        ok = lambda data=None: httpx.Response(200, json={"result": "ok", "data": data or {}})  # noqa: E731
+        if path == "/addons" and method == "GET":
+            return ok({"addons": self.addons})
+        if (m := re.fullmatch(r"/addons/([^/]+)/info", path)) and method == "GET":
+            a = next((x for x in self.addons if x["slug"] == m.group(1)), None)
+            if not a:
+                return httpx.Response(400, json={"result": "error", "message": "Addon does not exist"})
+            return ok(a)
+        if (m := re.fullmatch(r"/addons/([^/]+)/logs", path)) and method == "GET":
+            return httpx.Response(200, text="line1\nline2\nlistening to udp addr=10.77.0.20:53\n")
+        if (m := re.fullmatch(r"/addons/([^/]+)/(start|stop|restart|update|rebuild)", path)) and method == "POST":
+            for a in self.addons:
+                if a["slug"] == m.group(1):
+                    a["state"] = "stopped" if m.group(2) == "stop" else "started"
+            return ok()
+        if re.fullmatch(r"/(core|supervisor|host)/logs", path):
+            return httpx.Response(200, text="boot\nready\n")
+        if path == "/backups/new/full" and method == "POST":
+            return ok({"job_id": "job123"})
+        if path == "/backups" and method == "GET":
+            return ok({"backups": [{"slug": "b1", "name": "Nightly", "date": "2026-12-06T03:00:00", "type": "full"}]})
+        if path.startswith("/jobs/"):
+            return ok({"name": "backup_manager_full_backup", "done": False, "progress": 40})
+        if re.fullmatch(r"/host/(reboot|shutdown)", path):
+            return ok()
+        return httpx.Response(404, json={"result": "error", "message": f"no route {path}"})
+
     def _service(self, domain: str, service: str, request: httpx.Request) -> httpx.Response:
         self.service_calls.append((domain, service, json.loads(request.content or b"{}")))
         if domain in ("scene", "logbook", "persistent_notification"):
@@ -295,6 +339,7 @@ class FakeWS:
             self.queue.append(json.dumps({"type": "auth_ok" if ok else "auth_invalid", "message": "bad token"}))
             return
         self.ha.ws_commands.append(msg["type"])
+        self.ha.ws_sent.append(msg)
         # an unrelated event frame first: the client must skip it
         self.queue.append(json.dumps({"id": 999, "type": "event", "event": {}}))
         results = {
@@ -325,6 +370,15 @@ class FakeWS:
                 },
             },
         }
+        if msg["type"] in self.ha.ws_extra:
+            r = self.ha.ws_extra[msg["type"]]
+            r = r(msg) if callable(r) else r
+            if isinstance(r, Exception):
+                self.queue.append(json.dumps({"id": msg["id"], "type": "result", "success": False,
+                                              "error": {"code": "failed", "message": str(r)}}))
+            else:
+                self.queue.append(json.dumps({"id": msg["id"], "type": "result", "success": True, "result": r}))
+            return
         if msg["type"] in results:
             self.queue.append(
                 json.dumps({"id": msg["id"], "type": "result", "success": True, "result": results[msg["type"]]})
